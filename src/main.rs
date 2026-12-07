@@ -24,6 +24,7 @@ mod sim;
 mod spill;
 mod store;
 mod tile;
+mod tree;
 mod util;
 mod varint;
 mod verify;
@@ -557,7 +558,7 @@ fn main() -> Result<()> {
         } => sim::relation_load(&input, block_weight)?,
         Cmd::Stats { file } => {
             let store = store::Store::open(&file, false)?;
-            stats(&store);
+            stats(&store)?;
         }
         Cmd::Digest { file } => {
             let store = store::Store::open(&file, false)?;
@@ -628,7 +629,7 @@ fn main() -> Result<()> {
 
 /// Print where the bytes of a file are. Reads the directory and the
 /// tables only, no block.
-fn stats(store: &store::Store) {
+fn stats(store: &store::Store) -> Result<()> {
     use std::collections::BTreeMap;
     #[derive(Default)]
     struct Z {
@@ -642,7 +643,7 @@ fn stats(store: &store::Store) {
     let mut last = None;
     let mut parts = 0u64;
     let mut sizes: Vec<u32> = Vec::with_capacity(store.dir.len());
-    for (addr, ext) in store.dir.iter() {
+    for (addr, ext) in store.dir.iter()? {
         let z = by_zoom.entry(addr.z()).or_default();
         if last != Some(addr.tile()) {
             z.tiles += 1;
@@ -697,7 +698,7 @@ fn stats(store: &store::Store) {
         sizes.last().copied().unwrap_or(0) as f64 / 1024.0
     );
     let mut kinds: BTreeMap<&'static str, (u64, u64, u64)> = BTreeMap::new();
-    for (e, what) in store.live_extents() {
+    for (e, what) in store.live_extents()? {
         let k = kinds.entry(what).or_default();
         k.0 += 1;
         k.1 += e.len as u64;
@@ -718,4 +719,5 @@ fn stats(store: &store::Store) {
         store.dangling.len(),
         store.relrel.len()
     );
+    Ok(())
 }

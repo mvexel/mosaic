@@ -83,7 +83,8 @@ pub fn verify(store: &Store) -> Result<VerifyReport> {
             e.add(msg);
         }
     };
-    let blocks: Vec<(Tile, Extent)> = store.dir.iter().collect();
+    let blocks: Vec<(Tile, Extent)> = store.dir.iter()?;
+    let roots = crate::store::Roots::of(blocks.iter().map(|b| &b.0));
 
     // Pass A: every element with its block; placement; order within blocks.
     let parts: Vec<Result<PassA>> = blocks
@@ -106,9 +107,9 @@ pub fn verify(store: &Store) -> Result<VerifyReport> {
                 // its home, and a tile with several blocks holds only what
                 // is homed at the tile itself.
                 let tile = root.tile();
-                let several = store.dir.part_count(tile) > 1;
+                let several = roots.part_count(tile) > 1;
                 let misplaced =
-                    |home: Tile| store.dir.root_of(home) != tile || (several && home != tile);
+                    |home: Tile| roots.root_of(home) != tile || (several && home != tile);
                 for r in 0..b.n_id.len() {
                     out.nodes.push((b.n_id[r], b.n_lon[r], b.n_lat[r], bi));
                     out.weight += b.node_weight(r as u32) as u64;
@@ -417,13 +418,13 @@ pub fn verify(store: &Store) -> Result<VerifyReport> {
     // What neither covers is slack inside the last unit of each extent,
     // which the allocation unit accounts for, so the comparison is
     // made in units.
-    let mut spans: Vec<(u64, u64, &'static str)> = store
-        .live_extents()
-        .into_iter()
-        .map(|(e, what)| (e.off / UNIT, e.units(), what))
+    let live = store.live_extents()?;
+    let mut spans: Vec<(u64, u64, &'static str)> = live
+        .iter()
+        .map(|&(e, what)| (e.off / UNIT, e.units(), what))
         .collect();
     rep.live_extents = spans.len() as u64;
-    rep.live_bytes = store.live_extents().iter().map(|e| e.0.len as u64).sum();
+    rep.live_bytes = live.iter().map(|e| e.0.len as u64).sum();
     let free = store.alloc.free_list();
     rep.free_bytes = free.iter().map(|f| f.1).sum::<u64>() * UNIT;
     spans.extend(free.iter().map(|&(o, l)| (o, l, "free")));

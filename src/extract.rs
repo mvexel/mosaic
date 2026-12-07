@@ -42,14 +42,19 @@ pub struct ExtractStats {
 }
 
 /// Roots whose blocks can hold a feature intersecting `bbox`, in path order.
-pub fn candidates(dir: &Directory, bbox: &BBox) -> Vec<(Tile, Extent)> {
-    fn walk(dir: &Directory, q: &(u64, u64, u64, u64), t: Tile, out: &mut Vec<(Tile, Extent)>) {
+pub fn candidates(dir: &Directory, bbox: &BBox) -> Result<Vec<(Tile, Extent)>> {
+    fn walk(
+        dir: &Directory,
+        q: &(u64, u64, u64, u64),
+        t: Tile,
+        out: &mut Vec<(Tile, Extent)>,
+    ) -> Result<()> {
         let (x0, y0, x1, y1) = t.loose_bounds();
         if q.2 < x0 || q.0 > x1 || q.3 < y0 || q.1 > y1 {
-            return;
+            return Ok(());
         }
-        out.extend(dir.parts(t));
-        if t.z() < ZMAX && dir.has_roots_below(t) {
+        out.extend(dir.parts(t)?);
+        if t.z() < ZMAX && dir.has_roots_below(t)? {
             for dx in 0..2 {
                 for dy in 0..2 {
                     walk(
@@ -57,10 +62,11 @@ pub fn candidates(dir: &Directory, bbox: &BBox) -> Vec<(Tile, Extent)> {
                         q,
                         Tile::new(t.z() + 1, t.x() * 2 + dx, t.y() * 2 + dy),
                         out,
-                    );
+                    )?;
                 }
             }
         }
+        Ok(())
     }
     let q = (
         ux(bbox.min_lon) as u64,
@@ -69,21 +75,13 @@ pub fn candidates(dir: &Directory, bbox: &BBox) -> Vec<(Tile, Extent)> {
         uy(bbox.max_lat) as u64,
     );
     let mut out = Vec::new();
-    walk(dir, &q, Tile::ROOT, &mut out);
-    out
+    walk(dir, &q, Tile::ROOT, &mut out)?;
+    Ok(out)
 }
 
 /// Length of a block's header, which both a peek and a decode read.
 fn header_len(data: &[u8]) -> u64 {
-    let mut rd = crate::varint::Rd::new(data);
-    rd.get_u8();
-    let n = rd.get_u();
-    for _ in 0..n.min(crate::block::NFRAMES as u64) {
-        rd.get_u8();
-        rd.get_u();
-        rd.get_u();
-    }
-    rd.pos() as u64
+    crate::block::header_len(data).unwrap_or(0) as u64
 }
 
 fn any_in(bbox: &BBox, lons: &[i32], lats: &[i32]) -> bool {
@@ -105,7 +103,7 @@ pub fn extract(store: &mut Store, bbox: &BBox, sink: &PbfSink) -> Result<Extract
     let mut st = ExtractStats {
         ..Default::default()
     };
-    let cands = candidates(&store.dir, bbox);
+    let cands = candidates(&store.dir, bbox)?;
     st.blocks_read = cands.len();
     st.bytes_candidates = cands.iter().map(|c| c.1.len as u64).sum();
 
@@ -185,16 +183,16 @@ pub fn extract(store: &mut Store, bbox: &BBox, sink: &PbfSink) -> Result<Extract
     let mut by_tile: HashMap<Tile, Vec<i64>> = HashMap::new();
     for &(id, lon, lat) in &outside {
         by_tile
-            .entry(store.dir.root_of(Tile::of_point(lon, lat, ZMAX)))
+            .entry(store.dir.root_of(Tile::of_point(lon, lat, ZMAX))?)
             .or_default()
             .push(id);
     }
     // A node is in one of its root's blocks; which one, only the ID map
     // knows, and reading them all is cheaper than asking it per node.
-    let by_block: Vec<(Tile, &Vec<i64>)> = by_tile
-        .iter()
-        .flat_map(|(t, ids)| store.dir.parts(*t).map(move |p| (p.0, ids)))
-        .collect();
+    let mut by_block: Vec<(Tile, &Vec<i64>)> = Vec::new();
+    for (t, ids) in &by_tile {
+        by_block.extend(store.dir.parts(*t)?.into_iter().map(|p| (p.0, ids)));
+    }
     st.node_blocks_read = by_block.len();
     {
         let store = &*store;
@@ -203,7 +201,7 @@ pub fn extract(store: &mut Store, bbox: &BBox, sink: &PbfSink) -> Result<Extract
             .map_init(
                 || (Decoder::new(), Batch::new()),
                 |(dec, b), (t, ids)| -> Result<u64> {
-                    let Some(ext) = store.dir.get(*t) else {
+                    let Some(ext) = store.dir.get(*t)? else {
                         return Ok(0);
                     };
                     let dec = dec.as_mut().map_err(|e| anyhow::anyhow!("{e}"))?;
@@ -233,7 +231,7 @@ pub fn extract(store: &mut Store, bbox: &BBox, sink: &PbfSink) -> Result<Extract
                 continue;
             }
             let root = store.idmap_get(REL, p)?;
-            let Some(ext) = store.dir.get(root) else {
+            let Some(ext) = store.dir.get(root)? else {
                 continue;
             };
             b.clear();
@@ -250,7 +248,7 @@ pub fn extract(store: &mut Store, bbox: &BBox, sink: &PbfSink) -> Result<Extract
 
 /// Every element of the file.
 pub fn export(store: &Store, sink: &PbfSink) -> Result<()> {
-    let blocks: Vec<_> = store.dir.iter().collect();
+    let blocks = store.dir.iter()?;
     blocks
         .par_iter()
         .map_init(

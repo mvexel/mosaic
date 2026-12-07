@@ -849,6 +849,8 @@ pub fn build(input: &Path, output: &Path, opts: &BuildOpts) -> Result<BuildRepor
     store.sync = opts.sync;
     // Per element type and tile with several blocks: (first ID, block).
     let mut bounds: [HashMap<Tile, Vec<(i64, Tile)>>; 3] = Default::default();
+    // Every block address, for the roots of the ID map pass.
+    let mut addrs: Vec<Tile> = Vec::new();
     // Partitions differ in size by orders of magnitude and each is read
     // back by one thread, so they are started by weight, not by count. In
     // memory a partition is about ten times its scratch bytes while it is
@@ -882,7 +884,8 @@ pub fn build(input: &Path, output: &Path, opts: &BuildOpts) -> Result<BuildRepor
             let (tiles, bytes): (Vec<Tile>, Vec<Vec<u8>>) = out.blocks.into_iter().unzip();
             let exts = store.append_all(&bytes)?;
             for (t, e) in tiles.into_iter().zip(exts) {
-                if store.dir.set(t, e).is_some() {
+                addrs.push(t);
+                if store.dir.set(t, e)?.is_some() {
                     bail!("two blocks for tile {t:?}");
                 }
                 rep.blocks += 1;
@@ -907,10 +910,12 @@ pub fn build(input: &Path, output: &Path, opts: &BuildOpts) -> Result<BuildRepor
     for list in bounds.iter_mut().flat_map(|m| m.values_mut()) {
         list.sort_unstable_by_key(|e| e.0);
     }
+    let roots = crate::store::Roots::of(&addrs);
+    drop(addrs);
     for (ty, b) in idmaps.iter_mut().enumerate() {
         b.finish();
         rep.idmap_home_runs[ty] = b.runs;
-        let dir = &store.dir;
+        let roots = &roots;
         let bounds = &bounds[ty];
         let pages: Vec<(u32, Vec<u8>, u64)> = std::mem::take(&mut b.done)
             .par_iter()
@@ -920,7 +925,7 @@ pub fn build(input: &Path, output: &Path, opts: &BuildOpts) -> Result<BuildRepor
                     if t == Tile::ABSENT {
                         return emit(start, t);
                     }
-                    let root = dir.root_of(t);
+                    let root = roots.root_of(t);
                     let Some(list) = bounds.get(&root) else {
                         return emit(start, root);
                     };

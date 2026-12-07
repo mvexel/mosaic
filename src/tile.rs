@@ -193,6 +193,15 @@ impl Tile {
     }
 
     /// Exclusive upper bound of the path keys of this tile's subtree.
+    /// The tile of a path key: the inverse of `path_key`, part zero.
+    pub fn from_path_key(k: u64, z: u8) -> Tile {
+        if k >= 1 << 40 {
+            return Tile::non_spatial(z, k & Tile::GROUP_MASK);
+        }
+        let m = k >> (32 - 2 * z.min(ZMAX) as u32);
+        Tile::new(z, compact(m >> 1), compact(m))
+    }
+
     #[inline]
     pub fn path_end(self) -> u64 {
         let (k, z) = self.path_key();
@@ -225,6 +234,16 @@ fn spread(v: u32) -> u64 {
 #[inline]
 pub fn interleave(x: u32, y: u32) -> u64 {
     (spread(x) << 1) | spread(y)
+}
+
+#[inline]
+fn compact(v: u64) -> u32 {
+    let mut x = v & 0x5555_5555;
+    x = (x | (x >> 1)) & 0x3333_3333;
+    x = (x | (x >> 2)) & 0x0f0f_0f0f;
+    x = (x | (x >> 4)) & 0x00ff_00ff;
+    x = (x | (x >> 8)) & 0x0000_ffff;
+    x as u32
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

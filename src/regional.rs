@@ -133,7 +133,7 @@ fn present(store: &mut Store, ty: usize, ids: &mut Vec<i64>) -> Result<HashSet<i
         .map_init(
             || (Decoder::new(), Batch::new()),
             |(dec, b), (root, ids)| {
-                let Some(ext) = store.dir.get(*root) else {
+                let Some(ext) = store.dir.get(*root)? else {
                     return Ok(Vec::new());
                 };
                 let dec = dec.as_mut().map_err(|e| anyhow::anyhow!("{e}"))?;

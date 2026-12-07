@@ -21,8 +21,8 @@ use std::borrow::Cow;
 use std::cell::RefCell;
 use xxhash_rust::xxh3::xxh3_64;
 
-pub const K_DIR_ROOT: u8 = 1;
-pub const K_DIR_CHUNK: u8 = 2;
+/// A node of the directory tree.
+pub const K_DIR_NODE: u8 = 1;
 pub const K_IDMAP_TABLE: u8 = 3;
 pub const K_IDMAP_PAGE: u8 = 4;
 pub const K_FREE: u8 = 5;
@@ -55,8 +55,7 @@ fn deflate(raw: &[u8]) -> Option<Vec<u8>> {
 
 pub fn kind_name(kind: u8) -> &'static str {
     match kind {
-        K_DIR_ROOT => "directory root",
-        K_DIR_CHUNK => "directory chunk",
+        K_DIR_NODE => "directory node",
         K_IDMAP_TABLE => "ID map table",
         K_IDMAP_PAGE => "ID map page",
         K_FREE => "free list",
@@ -161,13 +160,13 @@ mod tests {
     #[test]
     fn wrong_kind_and_damage_are_errors() {
         let raw = vec![5u8; 1000];
-        let b = wrap(K_DIR_CHUNK, &raw);
+        let b = wrap(K_DIR_NODE, &raw);
         assert!(unwrap(K_FREE, &b).is_err());
         for i in 0..b.len() {
             let mut bad = b.clone();
             bad[i] ^= 0x10;
-            assert!(unwrap(K_DIR_CHUNK, &bad).is_err(), "flip at {i} went unnoticed");
-            assert!(unwrap(K_DIR_CHUNK, &b[..i]).is_err());
+            assert!(unwrap(K_DIR_NODE, &bad).is_err(), "flip at {i} went unnoticed");
+            assert!(unwrap(K_DIR_NODE, &b[..i]).is_err());
         }
     }
 }

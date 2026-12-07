@@ -292,7 +292,7 @@ fn read_all(store: &Store) -> BTreeMap<(u8, i64), Change> {
     let mut out = BTreeMap::new();
     let mut dec = Decoder::new().unwrap();
     let s = |b: &Batch, id: u32| String::from_utf8(b.strings.get(id).to_vec()).unwrap();
-    for (addr, ext) in store.dir.iter() {
+    for (addr, ext) in store.dir.iter().unwrap() {
         let mut b = Batch::new();
         dec.decode(&store.block(addr, ext).unwrap(), M_ALL, &mut b)
             .unwrap();
@@ -433,8 +433,8 @@ fn run_with(seed: u64, rounds: usize, ops: usize, weight: u32, meta: bool) {
                         let home = crate::tile::Tile::of_point(c.lon, c.lat, 16);
                         let inp: Vec<&Change> =
                             changes.iter().filter(|x| (x.kind, x.id) == *k).collect();
-                        let roots: Vec<_> = store.dir.iter().map(|d| d.0).collect();
-                        panic!("round {round}: {k:?} missing from the file\n model {c:?}\n home {home:?} key {:?} root {:?}\n in diff: {inp:?}\n roots: {roots:?}", home.path_key(), store.dir.root_of(home))
+                        let roots: Vec<_> = store.dir.iter().unwrap().iter().map(|d| d.0).collect();
+                        panic!("round {round}: {k:?} missing from the file\n model {c:?}\n home {home:?} key {:?} root {:?}\n in diff: {inp:?}\n roots: {roots:?}", home.path_key(), store.dir.root_of(home).unwrap())
                     }
                     Some(h) if h != c => {
                         panic!("round {round}: {k:?} differs\n file  {h:?}\n model {c:?}")

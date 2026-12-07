@@ -227,7 +227,7 @@ its byte offset and byte length.
 | 112 | 4 | block weight bound |
 | 116 | 1 | `refs_zmax`: relations homed at this zoom or above are in the reference index; 16 means all |
 | 117 | 3 | reserved, zero |
-| 120 | 13 × 16 | roots: offset u64, length u32, tree height u8 (slot 0 directory, 1–3 ID map tables of nodes, ways and relations, 4 free list, 5 relation table, 6 dangling reference table; the others zero) |
+| 120 | 13 × 16 | roots: offset u64, length u32, tree height u8 (slot 0 directory tree, 1–3 ID map tables of nodes, ways and relations, 4 free list, 5 relation table, 6 dangling reference table; the others zero) |
 | 328 | 2 + 256 | replication base URL: length u16, bytes |
 | 586 | 1 + 64 | program that wrote the file: length u8, bytes |
 | *h* | 8 | XXH3-64 of bytes 0 to *h* |
@@ -252,7 +252,8 @@ of these bits. Version 1.0 defines one:
 
 ### Envelope
 
-Every extent other than a block (tables, ID map pages) is an envelope:
+Every extent other than a block (tree nodes, tables, ID map pages) is an
+envelope:
 
 ```
 envelope = kind:u8  flags:u8  raw_len:varint  stored_len:varint  payload  checksum:u64
@@ -261,19 +262,51 @@ envelope = kind:u8  flags:u8  raw_len:varint  stored_len:varint  payload  checks
 `flags` bit 0 says the payload is a zstd frame inflating to `raw_len`
 bytes; otherwise `stored_len` equals `raw_len`. The checksum is XXH3-64 of
 every byte before it. The kind names what the extent holds (1 directory
-root, 2 directory chunk, 3 ID map table, 4 ID map page, 5 free list, 6
-relation table, 7 dangling reference table), and a reader checks it. An
+tree node, 3 ID map table, 4 ID map page, 5 free list, 6 relation table,
+7 dangling reference table; 2 is unused), and a reader checks it. An
 extent may be longer than its envelope; the bytes after it are ignored.
+
+### Trees
+
+An index that changes with the data is a copy-on-write B+tree of `u128`
+keys. A node is the payload of an envelope:
+
+```
+node        = level:u8  generation:varint  count:varint  key-delta{count}  entry{count}
+leaf entry  = value, delta coded against the previous value of the node
+inner entry = child offset in units (signed delta from the previous child)
+              child length:varint  child generation:varint  entries below:varint
+```
+
+Level 0 is a leaf. Keys ascend strictly within a node and are LEB128
+deltas from the previous key, the first from zero. In an inner node the key
+of a child is a lower bound of every key below it; child *i* holds the keys
+from its own key up to the key of child *i* + 1, and keys below the first
+child's key belong to the first child. A reader checks that the node a
+pointer leads to has the generation and level the pointer names: a node in
+space that was reused since reads as an error, not as other data. The
+superblock gives the root and the height (0 for an empty tree, 1 for a
+single leaf); the root's own generation is not checked.
+
+How large nodes are is the writer's choice; a reader accepts nodes of up to
+64 KiB inflated. The prototype writes leaves of about 2 KiB and inner nodes
+of about 4 KiB before compression, splits nodes that grow past that, and
+merges a node that shrinks below a quarter of it with a neighbour. A commit
+rewrites the leaves that change and the inner nodes on their paths, and
+nothing else.
+
+- **Directory.** One entry per block. Key: the path key of the block's tile
+  (section 1's order of tiles: Morton code of the tile left-aligned to 32
+  bits, or 2⁴⁰ plus the group number for a group tile) shifted left by 24,
+  or'ed with the zoom code shifted left by 16, or'ed with the part number.
+  Keys thereby sort parents before children, siblings in Morton order and
+  the blocks of a tile by part. Value: the block's extent, as offset in
+  units (delta from the previous entry, signed) and length in bytes.
 
 ### Tables
 
 A table is the payload of an envelope.
 
-- **Directory.** Blocks are grouped into chunks by the upper bits of their
-  tile's position in the quadtree (Morton code of the tile, left-aligned to
-  32 bits, shifted right by 18). A chunk lists `address, offset in units,
-  length` for each block. The directory root lists the chunks. An update
-  rewrites the chunks whose blocks moved.
 - **ID maps**, one per element type. A map is divided into pages of 65 536
   IDs. A page is a list of runs `(first ID in page, block address)`: every
   ID from one run's start to the next maps to that block. An ID that is not

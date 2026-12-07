@@ -110,7 +110,7 @@ fn totals_of(b: &Batch) -> Totals {
 
 /// Decode every block (the frames in `mask`) on all threads.
 pub fn scan(store: &Store, mask: u32) -> Result<Totals> {
-    let blocks: Vec<_> = store.dir.iter().collect();
+    let blocks = store.dir.iter()?;
     blocks
         .par_iter()
         .map_init(
@@ -150,7 +150,7 @@ pub struct RingTotals {
 /// block are inflated, and no other record is looked up.
 pub fn rings(store: &Store) -> Result<RingTotals> {
     use crate::block::{M_GEOM, M_R};
-    let blocks: Vec<_> = store.dir.iter().collect();
+    let blocks = store.dir.iter()?;
     blocks
         .par_iter()
         .map_init(
@@ -463,7 +463,7 @@ pub fn digest_batch(
 }
 
 pub fn digest_mosaic(store: &Store, list: bool) -> Result<(Digest, Vec<(u8, i64, u128)>)> {
-    let blocks: Vec<_> = store.dir.iter().collect();
+    let blocks = store.dir.iter()?;
     let parts: Vec<Result<(Digest, Vec<(u8, i64, u128)>)>> = blocks
         .par_iter()
         .map_init(

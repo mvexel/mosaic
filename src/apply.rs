@@ -185,40 +185,40 @@ impl<'a> Applier<'a> {
 
     /// The root of features homed at `home`: the deepest tile at or above
     /// it that has a block, counting the blocks this commit opens.
-    fn root_tile(&self, home: Tile) -> Tile {
+    fn root_tile(&self, home: Tile) -> Result<Tile> {
         if !home.is_spatial() {
-            return home;
+            return Ok(home);
         }
         let mut t = home;
         loop {
-            if self.store.dir.is_root(t) || (!self.pending.is_empty() && self.pending.contains(&t))
-            {
-                return t;
+            if (!self.pending.is_empty() && self.pending.contains(&t)) || self.store.dir.is_root(t)? {
+                return Ok(t);
             }
             match t.parent() {
                 Some(p) => t = p,
-                None => return Tile::ROOT,
+                None => return Ok(Tile::ROOT),
             }
         }
     }
 
     /// Whether a feature in block `addr` can stay there with home `home`.
-    fn stays(&self, addr: Tile, home: Tile) -> bool {
-        let root = self.root_tile(home);
-        root == addr.tile() && (home == root || self.store.dir.part_count(root) <= 1)
+    fn stays(&self, addr: Tile, home: Tile) -> Result<bool> {
+        let root = self.root_tile(home)?;
+        Ok(root == addr.tile() && (home == root || self.store.dir.part_count(root)? <= 1))
     }
 
     /// The block a feature homed at `home` is put in.
-    fn target(&mut self, home: Tile) -> Tile {
-        let root = self.root_tile(home);
-        match self.store.dir.part_count(root) {
+    fn target(&mut self, home: Tile) -> Result<Tile> {
+        let root = self.root_tile(home)?;
+        let parts = self.store.dir.parts(root)?;
+        Ok(match parts.len() {
             0 => {
                 self.pending.insert(root);
                 root
             }
-            1 => self.store.dir.parts(root).next().map_or(root, |p| p.0),
+            1 => parts[0].0,
             // The newest block of a tile takes its new features.
-            _ if home == root => self.store.dir.parts(root).next_back().map_or(root, |p| p.0),
+            _ if home == root => parts[parts.len() - 1].0,
             _ => {
                 let child = home.ancestor(root.z() + 1);
                 if self.pending.insert(child) {
@@ -226,20 +226,20 @@ impl<'a> Applier<'a> {
                 }
                 child
             }
-        }
+        })
     }
 
     /// Where a feature homed at `home` goes: where it was, if it can stay.
-    fn place(&mut self, home: Tile, old: Option<Tile>) -> Tile {
+    fn place(&mut self, home: Tile, old: Option<Tile>) -> Result<Tile> {
         match old {
-            Some(addr) if self.stays(addr, home) => addr,
+            Some(addr) if self.stays(addr, home)? => Ok(addr),
             _ => self.target(home),
         }
     }
 
     fn load(&mut self, root: Tile) -> Result<&mut EditBlock> {
         if !self.blocks.contains_key(&root) {
-            let blk = match self.store.dir.get(root) {
+            let blk = match self.store.dir.get(root)? {
                 Some(ext) => {
                     let bytes = self.store.block(root, ext)?;
                     self.stats.blocks_loaded += 1;
@@ -372,7 +372,7 @@ impl<'a> Applier<'a> {
             let v = self.scratch.strings.intern(v.as_bytes());
             self.scratch.push_node_tag(k, v);
         }
-        let root = self.place(Tile::of_point(c.lon, c.lat, ZMAX), old.map(|o| o.0));
+        let root = self.place(Tile::of_point(c.lon, c.lat, ZMAX), old.map(|o| o.0))?;
         self.insert_scratch(NODE, root, old.map(|o| o.0))?;
         self.node_now.insert(c.id, Some((c.lon, c.lat)));
         Ok(())
@@ -478,33 +478,34 @@ impl<'a> Applier<'a> {
                 self.store.dangling_insert(NODE, c.refs[i], WAY, c.id);
             }
         }
-        let root = self.place(self.scratch.way_home(0), old.map(|o| o.0));
+        let root = self.place(self.scratch.way_home(0), old.map(|o| o.0))?;
         self.insert_scratch(WAY, root, old.map(|o| o.0))?;
         self.way_now.insert(c.id, Some((lons, lats)));
         Ok(())
     }
 
     /// The blocks that can hold a feature containing any of the points.
-    fn roots_around(&self, points: impl Iterator<Item = (i32, i32)>) -> Vec<Tile> {
+    fn roots_around(&self, points: impl Iterator<Item = (i32, i32)>) -> Result<Vec<Tile>> {
         let mut homes: HashSet<Tile> = HashSet::new();
-        let mut tiles: HashSet<Tile> = HashSet::new();
         for (lon, lat) in points {
             homes_containing(lon, lat, |t| {
-                if homes.insert(t) {
-                    tiles.insert(self.root_tile(t));
-                }
+                homes.insert(t);
             });
+        }
+        let mut tiles: HashSet<Tile> = HashSet::new();
+        for t in homes {
+            tiles.insert(self.root_tile(t)?);
         }
         let mut out = Vec::new();
         for t in tiles {
             let n = out.len();
-            out.extend(self.store.dir.parts(t).map(|p| p.0));
+            out.extend(self.store.dir.parts(t)?.into_iter().map(|p| p.0));
             // A block this commit opened is not in the directory yet.
             if out.len() == n && self.blocks.contains_key(&t) {
                 out.push(t);
             }
         }
-        out
+        Ok(out)
     }
 
     /// Ways, outside this diff's own way changes, that use a node whose
@@ -512,7 +513,7 @@ impl<'a> Applier<'a> {
     fn patch_ways(&mut self) -> Result<()> {
         let mut hits: HashSet<(Tile, i64)> = HashSet::new();
         // By position: ways that hold the old coordinates of a node.
-        let roots = self.roots_around(self.node_was.values().copied());
+        let roots = self.roots_around(self.node_was.values().copied())?;
         let mut cold: Vec<Tile> = Vec::new();
         for root in roots {
             match self.blocks.get(&root) {
@@ -539,7 +540,7 @@ impl<'a> Applier<'a> {
             .map_init(
                 || (Decoder::new(), Batch::new()),
                 |(dec, b), &root| {
-                    let Some(ext) = store.dir.get(root) else {
+                    let Some(ext) = store.dir.get(root)? else {
                         return Ok((0, Vec::new()));
                     };
                     let dec = dec.as_mut().map_err(|e| anyhow::anyhow!("{e}"))?;
@@ -613,8 +614,8 @@ impl<'a> Applier<'a> {
                 blk.batch.wr_lat[span].to_vec(),
             );
             let home = blk.batch.way_home(row);
-            if !self.stays(root, home) {
-                let to = self.target(home);
+            if !self.stays(root, home)? {
+                let to = self.target(home)?;
                 if to != root {
                     self.move_row(WAY, id, root, to)?;
                 }
@@ -677,7 +678,7 @@ impl<'a> Applier<'a> {
             let words = rings::assemble(&self.scratch, 0);
             self.scratch.set_rings(&words);
         }
-        let root = self.place(self.scratch.rel_home(0), old_root);
+        let root = self.place(self.scratch.rel_home(0), old_root)?;
         self.insert_scratch(REL, root, old_root)
     }
 
@@ -828,7 +829,7 @@ impl<'a> Applier<'a> {
     /// geometry of a node or way whose geometry changed.
     fn patch_rels(&mut self) -> Result<()> {
         let mut hits: HashSet<(Tile, i64)> = HashSet::new();
-        let roots = self.roots_around(self.node_was.values().chain(self.way_was.values()).copied());
+        let roots = self.roots_around(self.node_was.values().chain(self.way_was.values()).copied())?;
         let (nodes, ways, own) = (&self.geom_nodes, &self.geom_ways, &self.own_rels);
         let wanted = |b: &Batch, row: u32| {
             b.r_mem[row as usize].range().any(|m| match b.m_type[m] {
@@ -858,7 +859,7 @@ impl<'a> Applier<'a> {
             .map_init(
                 || (Decoder::new(), Batch::new()),
                 |(dec, b), &root| {
-                    let Some(ext) = store.dir.get(root) else {
+                    let Some(ext) = store.dir.get(root)? else {
                         return Ok((0, Vec::new()));
                     };
                     let dec = dec.as_mut().map_err(|e| anyhow::anyhow!("{e}"))?;
@@ -945,7 +946,7 @@ impl<'a> Applier<'a> {
                     if items.is_empty() {
                     } else if total <= 2 * bound {
                         emit(tile, 0, &mut items)?;
-                    } else if dir.part_count(tile) <= 1 {
+                    } else if dir.part_count(tile)? <= 1 {
                         // The tile's only block: push down what is homed
                         // below the tile.
                         split_tree(tile, b, &mut items, bound, &mut emit)?;
@@ -979,7 +980,7 @@ impl<'a> Applier<'a> {
                 let ext = self.store.write_new(&bytes, 0)?;
                 self.stats.blocks_written += 1;
                 self.stats.block_bytes_written += bytes.len() as u64;
-                let prev = self.store.dir.set(dest, ext);
+                let prev = self.store.dir.set(dest, ext)?;
                 if dest == addr {
                     kept = true;
                     if let Some(p) = prev {
@@ -993,7 +994,7 @@ impl<'a> Applier<'a> {
                 }
             }
             if !kept {
-                if let Some(p) = self.store.dir.remove(addr) {
+                if let Some(p) = self.store.dir.remove(addr)? {
                     self.store.release(p);
                 }
             }
@@ -1006,13 +1007,15 @@ impl<'a> Applier<'a> {
     /// new features keep going to the newest.
     fn new_part(&self, tile: Tile) -> Result<Tile> {
         let dir = &self.store.dir;
-        let last = dir.parts(tile).next_back().map_or(0, |p| p.0.part());
+        let parts = dir.parts(tile)?;
+        let last = parts.last().map_or(0, |p| p.0.part());
         if last < u16::MAX {
             return Ok(tile.with_part(last + 1));
         }
+        let used: HashSet<u16> = parts.iter().map(|p| p.0.part()).collect();
         (0..u16::MAX)
+            .find(|p| !used.contains(p))
             .map(|p| tile.with_part(p))
-            .find(|a| dir.get(*a).is_none())
             .with_context(|| format!("tile {tile:?} has no free block address"))
     }
 

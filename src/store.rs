@@ -8,8 +8,9 @@
 //! generation, so a commit is atomic. Extents released by a commit become
 //! reusable only once that commit is durable.
 
-use crate::envelope::{self, K_DANGLING, K_DIR_CHUNK, K_DIR_ROOT, K_FREE, K_IDMAP_PAGE, K_IDMAP_TABLE, K_RELREL};
+use crate::envelope::{self, K_DANGLING, K_DIR_NODE, K_FREE, K_IDMAP_PAGE, K_IDMAP_TABLE, K_RELREL};
 use crate::tile::{BBox, Tile};
+use crate::tree::{NodeWriter, Tree};
 use crate::varint::{put_i, put_u, Rd};
 use anyhow::{bail, Context, Result};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -17,7 +18,7 @@ use std::fs::{File, OpenOptions};
 use std::os::unix::fs::FileExt;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc;
+use std::sync::{mpsc, Arc};
 use xxhash_rust::xxh3::xxh3_64;
 
 /// First bytes of every Mosaic file. The high first byte and the newline
@@ -260,6 +261,114 @@ impl Super {
     }
 }
 
+/// The file, for reading extents: mapped when the store is read-only, read
+/// with `pread` otherwise. Shared by the store and its trees.
+pub struct Source {
+    file: File,
+    mmap: Option<memmap2::Mmap>,
+}
+
+impl Source {
+    fn new(file: File, map: bool) -> Result<Source> {
+        let mmap = if map {
+            // SAFETY: the mapping is read-only; a writer never overwrites an
+            // extent the generation this reader uses refers to.
+            Some(unsafe { memmap2::Mmap::map(&file) }.context("mmap")?)
+        } else {
+            None
+        };
+        Ok(Source { file, mmap })
+    }
+
+    /// A scratch file, read and written with `pread` and `pwrite`.
+    #[cfg(test)]
+    pub fn create(path: &Path) -> Result<Source> {
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(path)?;
+        Source::new(file, false)
+    }
+
+    #[cfg(test)]
+    pub fn write_at(&self, b: &[u8], off: u64) -> Result<()> {
+        Ok(self.file.write_all_at(b, off)?)
+    }
+
+    /// An extent read with `pread`.
+    pub fn read(&self, e: Extent) -> Result<Vec<u8>> {
+        let mut buf = vec![0u8; e.len as usize];
+        self.file
+            .read_exact_at(&mut buf, e.off)
+            .with_context(|| format!("read {} bytes at {}", e.len, e.off))?;
+        Ok(buf)
+    }
+
+    /// An extent borrowed from the mapping.
+    pub fn slice(&self, e: Extent) -> Result<&[u8]> {
+        let m = self.mmap.as_ref().context("store is not mapped")?;
+        m.get(e.off as usize..e.off as usize + e.len as usize)
+            .context("extent outside the file")
+    }
+
+    /// An extent's bytes: borrowed from the mapping when there is one, read
+    /// otherwise.
+    pub fn bytes(&self, e: Extent) -> Result<std::borrow::Cow<'_, [u8]>> {
+        if self.mmap.is_some() {
+            Ok(std::borrow::Cow::Borrowed(self.slice(e)?))
+        } else {
+            Ok(std::borrow::Cow::Owned(self.read(e)?))
+        }
+    }
+}
+
+/// Positional write. All writes of a store go through here so that the
+/// crash test can stop the process in the middle of any of them.
+fn pwrite(src: &Source, writes: &AtomicU64, crash_at: u64, bytes: &[u8], off: u64) -> Result<()> {
+    let k = writes.fetch_add(1, Ordering::Relaxed) + 1;
+    if crash_at != 0 && k == crash_at {
+        let _ = src.file.write_all_at(&bytes[..bytes.len() / 2], off);
+        eprintln!(
+            "crash injected in write {k} ({} bytes at {off})",
+            bytes.len()
+        );
+        std::process::abort();
+    }
+    src.file
+        .write_all_at(bytes, off)
+        .with_context(|| format!("write {} bytes at {off}", bytes.len()))
+}
+
+/// Writes the nodes of a tree to newly allocated space, for a commit.
+struct TreeWriter<'a> {
+    src: &'a Source,
+    alloc: &'a mut Allocator,
+    writes: &'a AtomicU64,
+    crash_at: u64,
+    written: &'a mut u64,
+}
+
+impl NodeWriter for TreeWriter<'_> {
+    fn write(&mut self, bytes: &[u8]) -> Result<Extent> {
+        let e = Extent {
+            off: 0,
+            len: bytes.len() as u32,
+        };
+        let off = self.alloc.alloc(e.units()) * UNIT;
+        pwrite(self.src, self.writes, self.crash_at, bytes, off)?;
+        *self.written += bytes.len() as u64;
+        Ok(Extent { off, len: e.len })
+    }
+
+    fn release(&mut self, e: Extent) {
+        if !e.is_null() {
+            self.alloc.release(e.off / UNIT, e.units());
+        }
+    }
+}
+
 /// The program and version that writes files, for the superblock.
 pub fn creator() -> String {
     format!("mosaic {}", env!("CARGO_PKG_VERSION"))
@@ -368,97 +477,151 @@ impl Allocator {
 
 // ---- directory -------------------------------------------------------------
 
-const DIR_CHUNK_SHIFT: u32 = 18;
-const DIR_CHUNK_NONE: u32 = 1 << 14;
+/// Key of a block address in the directory tree: path order (parents before
+/// children, siblings in Morton order), then part number.
+fn dir_key(addr: Tile) -> u128 {
+    let (k, z) = addr.path_key();
+    ((k as u128) << 24) | ((z as u128) << 16) | addr.part() as u128
+}
 
-fn dir_chunk(t: Tile) -> u32 {
-    if t.is_spatial() {
-        (t.path_key().0 >> DIR_CHUNK_SHIFT) as u32
-    } else {
-        DIR_CHUNK_NONE
-    }
+fn dir_addr(key: u128) -> Tile {
+    let k = (key >> 24) as u64;
+    let z = ((key >> 16) & 0xff) as u8;
+    Tile::from_path_key(k, z).with_part(key as u16)
+}
+
+/// Keys of every block of `tile`.
+fn tile_keys(tile: Tile) -> (u128, u128) {
+    let lo = dir_key(tile.with_part(0));
+    (lo, lo + (1 << 16))
 }
 
 /// Block roots. A root is a tile that has one block or more. A feature is
 /// stored in a block of the deepest root that is its home tile or an
-/// ancestor of it. Entries are block addresses: a tile and a part number.
-#[derive(Default)]
+/// ancestor of it. Entries are block addresses, a tile and a part number,
+/// and map to the block's extent. Stored as a tree (`tree.rs`), read node
+/// by node as it is needed.
 pub struct Directory {
-    map: BTreeMap<(u64, u8, u16), (Tile, Extent)>,
-    by_addr: HashMap<Tile, Extent>,
-    /// Number of blocks of every root.
-    tiles: HashMap<Tile, u32>,
-    chunk_ext: BTreeMap<u32, Extent>,
-    dirty: BTreeSet<u32>,
-}
-
-fn dir_key(addr: Tile) -> (u64, u8, u16) {
-    let (k, z) = addr.path_key();
-    (k, z, addr.part())
+    tree: Tree<Extent>,
 }
 
 impl Directory {
+    fn new(tree: Tree<Extent>) -> Directory {
+        Directory { tree }
+    }
+
     /// Number of blocks.
     pub fn len(&self) -> usize {
-        self.map.len()
+        self.tree.len() as usize
     }
 
-    pub fn get(&self, addr: Tile) -> Option<Extent> {
-        self.by_addr.get(&addr).copied()
+    pub fn get(&self, addr: Tile) -> Result<Option<Extent>> {
+        self.tree.get(dir_key(addr))
     }
 
-    pub fn set(&mut self, addr: Tile, e: Extent) -> Option<Extent> {
-        self.dirty.insert(dir_chunk(addr));
-        self.map.insert(dir_key(addr), (addr, e));
-        let prev = self.by_addr.insert(addr, e);
-        if prev.is_none() {
-            *self.tiles.entry(addr.tile()).or_insert(0) += 1;
-        }
-        prev
+    pub fn set(&mut self, addr: Tile, e: Extent) -> Result<Option<Extent>> {
+        self.tree.insert(dir_key(addr), e)
     }
 
-    pub fn remove(&mut self, addr: Tile) -> Option<Extent> {
-        self.dirty.insert(dir_chunk(addr));
-        self.map.remove(&dir_key(addr));
-        let prev = self.by_addr.remove(&addr);
-        if prev.is_some() {
-            if let Some(n) = self.tiles.get_mut(&addr.tile()) {
-                *n -= 1;
-                if *n == 0 {
-                    self.tiles.remove(&addr.tile());
-                }
-            }
-        }
-        prev
+    pub fn remove(&mut self, addr: Tile) -> Result<Option<Extent>> {
+        self.tree.remove(dir_key(addr))
     }
 
     /// Whether the tile has a block.
-    pub fn is_root(&self, tile: Tile) -> bool {
-        self.tiles.contains_key(&tile)
+    pub fn is_root(&self, tile: Tile) -> Result<bool> {
+        let (lo, hi) = tile_keys(tile);
+        Ok(!self.tree.range_limit(lo, hi, 1)?.is_empty())
     }
 
     /// Number of blocks of a tile.
-    pub fn part_count(&self, tile: Tile) -> usize {
-        self.tiles.get(&tile).copied().unwrap_or(0) as usize
+    pub fn part_count(&self, tile: Tile) -> Result<usize> {
+        Ok(self.parts(tile)?.len())
     }
 
     /// The blocks of a tile, by part number.
-    pub fn parts(&self, tile: Tile) -> impl DoubleEndedIterator<Item = (Tile, Extent)> + '_ {
-        let (k, z) = tile.path_key();
-        self.map
-            .range((k, z, 0)..=(k, z, u16::MAX))
-            .map(|(_, v)| *v)
+    pub fn parts(&self, tile: Tile) -> Result<Vec<(Tile, Extent)>> {
+        let (lo, hi) = tile_keys(tile);
+        Ok(self
+            .tree
+            .range(lo, hi)?
+            .into_iter()
+            .map(|(k, e)| (dir_addr(k), e))
+            .collect())
     }
 
     /// The root whose blocks store features homed at `home`. The world tile
     /// is the root of last resort whether or not it has a block yet.
+    pub fn root_of(&self, home: Tile) -> Result<Tile> {
+        if !home.is_spatial() {
+            return Ok(home);
+        }
+        let mut t = home;
+        loop {
+            if self.is_root(t)? {
+                return Ok(t);
+            }
+            match t.parent() {
+                Some(p) => t = p,
+                None => return Ok(Tile::ROOT),
+            }
+        }
+    }
+
+    /// All blocks in path order (parents before children, siblings in
+    /// Morton order, the blocks of one tile by part number).
+    pub fn iter(&self) -> Result<Vec<(Tile, Extent)>> {
+        Ok(self
+            .tree
+            .range(0, u128::MAX)?
+            .into_iter()
+            .map(|(k, e)| (dir_addr(k), e))
+            .collect())
+    }
+
+    /// Whether any root lies strictly below `t`.
+    pub fn has_roots_below(&self, t: Tile) -> Result<bool> {
+        let (k, z) = t.path_key();
+        let lo = ((k as u128) << 24) | (((z + 1) as u128) << 16);
+        let hi = (t.path_end() as u128) << 24;
+        Ok(!self.tree.range_limit(lo, hi, 1)?.is_empty())
+    }
+
+    /// Extents of the directory's tree nodes.
+    pub fn node_extents(&self) -> Result<Vec<Extent>> {
+        self.tree.node_extents()
+    }
+
+    /// Root and height, for the superblock.
+    pub fn root(&self) -> (Extent, u8) {
+        self.tree.root()
+    }
+}
+
+/// The roots of a list of blocks, in memory, for passes that ask for the
+/// root of every element: the build and `verify`.
+pub struct Roots(HashMap<Tile, u32>);
+
+impl Roots {
+    pub fn of<'a>(blocks: impl IntoIterator<Item = &'a Tile>) -> Roots {
+        let mut m = HashMap::new();
+        for a in blocks {
+            *m.entry(a.tile()).or_insert(0) += 1;
+        }
+        Roots(m)
+    }
+
+    pub fn part_count(&self, tile: Tile) -> usize {
+        self.0.get(&tile).copied().unwrap_or(0) as usize
+    }
+
+    /// As `Directory::root_of`.
     pub fn root_of(&self, home: Tile) -> Tile {
         if !home.is_spatial() {
             return home;
         }
         let mut t = home;
         loop {
-            if self.tiles.contains_key(&t) {
+            if self.0.contains_key(&t) {
                 return t;
             }
             match t.parent() {
@@ -466,69 +629,6 @@ impl Directory {
                 None => return Tile::ROOT,
             }
         }
-    }
-
-    /// All blocks in path order (parents before children, siblings in
-    /// Morton order, the blocks of one tile by part number).
-    pub fn iter(&self) -> impl Iterator<Item = (Tile, Extent)> + '_ {
-        self.map.values().copied()
-    }
-
-    /// Whether any root lies strictly below `t`.
-    pub fn has_roots_below(&self, t: Tile) -> bool {
-        let (k, z) = t.path_key();
-        self.map
-            .range((k, z + 1, 0)..(t.path_end(), 0, 0))
-            .next()
-            .is_some()
-    }
-
-    fn encode_chunk(&self, chunk: u32) -> Vec<u8> {
-        let (lo, hi) = if chunk == DIR_CHUNK_NONE {
-            ((1u64 << 40, 0u8, 0u16), (u64::MAX, u8::MAX, u16::MAX))
-        } else {
-            (
-                ((chunk as u64) << DIR_CHUNK_SHIFT, 0u8, 0u16),
-                (((chunk as u64 + 1) << DIR_CHUNK_SHIFT), 0u8, 0u16),
-            )
-        };
-        let mut b = Vec::new();
-        let entries: Vec<_> = if chunk == DIR_CHUNK_NONE {
-            self.map.range(lo..=hi).map(|(_, v)| *v).collect()
-        } else {
-            self.map.range(lo..hi).map(|(_, v)| *v).collect()
-        };
-        put_u(&mut b, entries.len() as u64);
-        for (t, e) in entries {
-            put_u(&mut b, t.0);
-            put_u(&mut b, e.off / UNIT);
-            put_u(&mut b, e.len as u64);
-        }
-        b
-    }
-
-    /// Extents of the stored directory chunks.
-    pub fn chunk_extents(&self) -> Vec<Extent> {
-        self.chunk_ext.values().copied().collect()
-    }
-
-    fn load_chunk(&mut self, b: &[u8]) -> Result<()> {
-        let mut rd = Rd::new(b);
-        let n = rd.get_u();
-        for _ in 0..n {
-            let t = Tile(rd.get_u());
-            let off = rd.get_u() * UNIT;
-            let len = rd.get_u() as u32;
-            if rd.err {
-                bail!("directory chunk truncated");
-            }
-            let e = Extent { off, len };
-            self.map.insert(dir_key(t), (t, e));
-            if self.by_addr.insert(t, e).is_none() {
-                *self.tiles.entry(t.tile()).or_insert(0) += 1;
-            }
-        }
-        Ok(())
     }
 }
 
@@ -831,7 +931,7 @@ impl IdMapBuilder {
 // ---- store -----------------------------------------------------------------
 
 pub struct Store {
-    file: File,
+    src: Arc<Source>,
     pub sb: Super,
     pub dir: Directory,
     pub idmaps: [IdMap; 3],
@@ -848,7 +948,6 @@ pub struct Store {
     /// integrity.
     pub dangling: BTreeSet<(u8, i64, u8, i64)>,
     dangling_dirty: bool,
-    mmap: Option<memmap2::Mmap>,
     pub sync: bool,
     /// Bytes written since open, by kind: blocks, ID map pages, tables.
     pub written: [u64; 3],
@@ -879,8 +978,10 @@ impl Store {
             end_units: DATA_START / UNIT,
             ..Default::default()
         };
+        let src = Arc::new(Source::new(file, false)?);
         Ok(Store {
-            file,
+            dir: Directory::new(Tree::empty(K_DIR_NODE, src.clone())),
+            src,
             sb: Super {
                 target_weight,
                 file_end: DATA_START,
@@ -888,14 +989,12 @@ impl Store {
                 creator: creator(),
                 ..Default::default()
             },
-            dir: Directory::default(),
             idmaps: Default::default(),
             alloc,
             relrel: BTreeSet::new(),
             relrel_dirty: false,
             dangling: BTreeSet::new(),
             dangling_dirty: false,
-            mmap: None,
             sync: true,
             written: [0; 3],
             writes: AtomicU64::new(0),
@@ -949,24 +1048,21 @@ impl Store {
                 sb.ro_compat & !KNOWN_RO_COMPAT
             );
         }
-        let mmap = if writable {
-            None
-        } else {
-            // SAFETY: the mapping is read-only; a concurrent writer never
-            // overwrites an extent this generation references.
-            Some(unsafe { memmap2::Mmap::map(&file) }.context("mmap")?)
-        };
+        let src = Arc::new(Source::new(file, !writable)?);
+        let (droot, dheight) = sb.roots[ROOT_DIR];
+        let dir = Directory::new(
+            Tree::open(K_DIR_NODE, src.clone(), droot, dheight).context("directory")?,
+        );
         let mut s = Store {
-            file,
+            src,
             sb,
-            dir: Directory::default(),
+            dir,
             idmaps: Default::default(),
             alloc: Allocator::default(),
             relrel: BTreeSet::new(),
             relrel_dirty: false,
             dangling: BTreeSet::new(),
             dangling_dirty: false,
-            mmap,
             sync: true,
             written: [0; 3],
             writes: AtomicU64::new(0),
@@ -974,23 +1070,6 @@ impl Store {
         };
         s.alloc.end_units = s.sb.file_end / UNIT;
 
-        // Directory.
-        let root = s.read_table(s.sb.root(ROOT_DIR), K_DIR_ROOT)?;
-        let mut rd = Rd::new(&root);
-        let n = rd.get_u();
-        for _ in 0..n {
-            let chunk = rd.get_u() as u32;
-            let e = Extent {
-                off: rd.get_u() * UNIT,
-                len: rd.get_u() as u32,
-            };
-            if rd.err {
-                bail!("directory root truncated");
-            }
-            s.dir.chunk_ext.insert(chunk, e);
-            let b = s.read_table(e, K_DIR_CHUNK)?;
-            s.dir.load_chunk(&b)?;
-        }
         // ID map page tables.
         for ty in 0..3 {
             let b = s.read_table(s.sb.root(ROOT_IDMAP + ty), K_IDMAP_TABLE)?;
@@ -1041,21 +1120,8 @@ impl Store {
         Ok(s)
     }
 
-    /// Positional write. All writes go through here so that the crash test
-    /// can stop the process in the middle of any of them.
     fn pwrite(&self, bytes: &[u8], off: u64) -> Result<()> {
-        let k = self.writes.fetch_add(1, Ordering::Relaxed) + 1;
-        if self.crash_at != 0 && k == self.crash_at {
-            let _ = self.file.write_all_at(&bytes[..bytes.len() / 2], off);
-            eprintln!(
-                "crash injected in write {k} ({} bytes at {off})",
-                bytes.len()
-            );
-            std::process::abort();
-        }
-        self.file
-            .write_all_at(bytes, off)
-            .with_context(|| format!("write {} bytes at {off}", bytes.len()))
+        pwrite(&self.src, &self.writes, self.crash_at, bytes, off)
     }
 
     pub fn write_calls(&self) -> u64 {
@@ -1068,28 +1134,13 @@ impl Store {
 
     /// Read an extent with pread.
     pub fn read_ext(&self, e: Extent) -> Result<Vec<u8>> {
-        let mut buf = vec![0u8; e.len as usize];
-        self.file
-            .read_exact_at(&mut buf, e.off)
-            .with_context(|| format!("read {} bytes at {}", e.len, e.off))?;
-        Ok(buf)
-    }
-
-    /// Borrow an extent from the mapping (read-only stores).
-    pub fn slice(&self, e: Extent) -> Result<&[u8]> {
-        let m = self.mmap.as_ref().context("store is not mapped")?;
-        m.get(e.off as usize..e.off as usize + e.len as usize)
-            .context("extent outside the file")
+        self.src.read(e)
     }
 
     /// An extent's bytes: borrowed from the mapping when there is one, read
     /// otherwise.
     pub fn bytes(&self, e: Extent) -> Result<std::borrow::Cow<'_, [u8]>> {
-        if self.mmap.is_some() {
-            Ok(std::borrow::Cow::Borrowed(self.slice(e)?))
-        } else {
-            Ok(std::borrow::Cow::Owned(self.read_ext(e)?))
-        }
+        self.src.bytes(e)
     }
 
     /// The bytes of the block at `addr`, checked to be that block: a block
@@ -1279,14 +1330,14 @@ impl Store {
 
     /// Every extent the current state uses, with a label, for the
     /// consistency check.
-    pub fn live_extents(&self) -> Vec<(Extent, &'static str)> {
+    pub fn live_extents(&self) -> Result<Vec<(Extent, &'static str)>> {
         let mut v: Vec<(Extent, &'static str)> = Vec::new();
-        v.extend(self.dir.iter().map(|d| (d.1, "block")));
+        v.extend(self.dir.iter()?.into_iter().map(|d| (d.1, "block")));
         v.extend(
             self.dir
-                .chunk_extents()
+                .node_extents()?
                 .into_iter()
-                .map(|e| (e, "directory chunk")),
+                .map(|e| (e, "directory node")),
         );
         for m in &self.idmaps {
             v.extend(m.pages.iter().map(|e| (*e, "ID map page")));
@@ -1294,12 +1345,11 @@ impl Store {
         for e in [0, 1, 2].map(|ty| self.sb.root(ROOT_IDMAP + ty)) {
             v.push((e, "ID map table"));
         }
-        v.push((self.sb.root(ROOT_DIR), "directory root"));
         v.push((self.sb.root(ROOT_RELREL), "relation table"));
         v.push((self.sb.root(ROOT_DANGLING), "dangling reference table"));
         v.push((self.sb.root(ROOT_FREE), "free list"));
         v.retain(|e| !e.0.is_null());
-        v
+        Ok(v)
     }
 
     /// Relations that have `child` as a member.
@@ -1379,29 +1429,16 @@ impl Store {
             self.dangling_dirty = false;
         }
 
-        let dir_changed = !self.dir.dirty.is_empty() || self.sb.root(ROOT_DIR).is_null();
-        let dirty: Vec<u32> = std::mem::take(&mut self.dir.dirty).into_iter().collect();
-        for chunk in dirty {
-            let raw = self.dir.encode_chunk(chunk);
-            let old = self.dir.chunk_ext.remove(&chunk).unwrap_or_default();
-            self.release(old);
-            if raw.len() > 1 {
-                let e = self.write_table(K_DIR_CHUNK, &raw)?;
-                self.dir.chunk_ext.insert(chunk, e);
-            }
-        }
-        if dir_changed {
-            let mut raw = Vec::new();
-            put_u(&mut raw, self.dir.chunk_ext.len() as u64);
-            for (&c, e) in &self.dir.chunk_ext {
-                put_u(&mut raw, c as u64);
-                put_u(&mut raw, e.off / UNIT);
-                put_u(&mut raw, e.len as u64);
-            }
-            let e = self.write_table(K_DIR_ROOT, &raw)?;
-            let old = self.sb.set_root(ROOT_DIR, e);
-            self.release(old);
-        }
+        let gen = self.sb.generation + 1;
+        let mut w = TreeWriter {
+            src: &self.src,
+            alloc: &mut self.alloc,
+            writes: &self.writes,
+            crash_at: self.crash_at,
+            written: &mut self.written[2],
+        };
+        self.dir.tree.commit(gen, &mut w)?;
+        self.sb.roots[ROOT_DIR] = self.dir.root();
 
         // The free list describes the state after this commit, so the space
         // for it is taken before it is serialized. Its extent is recorded at
@@ -1427,12 +1464,12 @@ impl Store {
         self.sb.file_end = self.alloc.end_units * UNIT;
         self.sb.generation += 1;
         if self.sync {
-            self.file.sync_data().context("sync data")?;
+            self.src.file.sync_data().context("sync data")?;
         }
         let slot = self.sb.generation % 2;
         self.pwrite(&self.sb.to_bytes(), slot * SB_SIZE)?;
         if self.sync {
-            self.file.sync_data().context("sync superblock")?;
+            self.src.file.sync_data().context("sync superblock")?;
         }
         self.alloc.apply_pending();
         Ok(())
@@ -1518,6 +1555,39 @@ mod tests {
         assert_eq!(q.get(300), Tile::ABSENT);
         // Everything mapped to one block leaves one run.
         assert_eq!(p.remap_runs(|start, _, _, emit| emit(start, g)).runs(), 1);
+    }
+
+    #[test]
+    fn directory_keys_roundtrip_in_path_order() {
+        let mut addrs = vec![
+            Tile::ROOT,
+            Tile::ROOT.with_part(7),
+            Tile::new(1, 1, 0),
+            Tile::new(8, 40, 90).with_part(65535),
+            Tile::new(16, 65535, 65535),
+            Tile::new(16, 12345, 54321).with_part(2),
+            Tile::homeless(5_000_000_000),
+            Tile::homeless(5_000_000_000).with_part(3),
+            Tile::homeless(0),
+        ];
+        for z in 0..=16u8 {
+            let n = 1u32 << z;
+            addrs.push(Tile::new(z, n - 1, n / 2));
+            addrs.push(Tile::new(z, n / 3, n - 1).with_part(z as u16));
+        }
+        for &a in &addrs {
+            assert_eq!(dir_addr(dir_key(a)), a, "{a:?}");
+        }
+        // Key order is the order of the prototype's directory: path key,
+        // zoom, part.
+        let mut by_key = addrs.clone();
+        by_key.sort_by_key(|&a| dir_key(a));
+        let mut by_tuple = addrs.clone();
+        by_tuple.sort_by_key(|&a| {
+            let (k, z) = a.path_key();
+            (k, z, a.part())
+        });
+        assert_eq!(by_key, by_tuple);
     }
 
     fn sample_super() -> Super {
@@ -1647,16 +1717,16 @@ mod tests {
         {
             let mut s = Store::create(&path, 65536).unwrap();
             let e = s.write_new(b"hello block", 0).unwrap();
-            s.dir.set(Tile::ROOT, e);
-            s.dir.set(Tile::new(8, 40, 90), e);
-            s.dir.set(Tile::new(8, 40, 90).with_part(3), e);
-            s.dir.set(Tile::new(9, 80, 180), e);
-            assert_eq!(s.dir.remove(Tile::new(9, 80, 180)), Some(e));
+            s.dir.set(Tile::ROOT, e).unwrap();
+            s.dir.set(Tile::new(8, 40, 90), e).unwrap();
+            s.dir.set(Tile::new(8, 40, 90).with_part(3), e).unwrap();
+            s.dir.set(Tile::new(9, 80, 180), e).unwrap();
+            assert_eq!(s.dir.remove(Tile::new(9, 80, 180)).unwrap(), Some(e));
             s.idmap_set(NODE, 5_000_000_000, Tile::new(16, 5, 6))
                 .unwrap();
             s.commit().unwrap();
             let e2 = s.write_new(b"second", 0).unwrap();
-            let old = s.dir.set(Tile::ROOT, e2);
+            let old = s.dir.set(Tile::ROOT, e2).unwrap();
             s.release(old.unwrap());
             s.commit().unwrap();
         }
@@ -1664,20 +1734,20 @@ mod tests {
         assert_eq!(s.sb.generation, 2);
         assert_eq!(s.dir.len(), 3);
         let t = Tile::new(8, 40, 90);
-        assert_eq!(s.dir.part_count(t), 2);
+        assert_eq!(s.dir.part_count(t).unwrap(), 2);
         assert_eq!(
-            s.dir.parts(t).map(|p| p.0.part()).collect::<Vec<_>>(),
+            s.dir.parts(t).unwrap().iter().map(|p| p.0.part()).collect::<Vec<_>>(),
             vec![0, 3]
         );
-        assert!(s.dir.is_root(t) && !s.dir.is_root(Tile::new(9, 80, 180)));
-        assert!(s.dir.has_roots_below(Tile::ROOT) && !s.dir.has_roots_below(t));
-        let e = s.dir.get(Tile::ROOT).unwrap();
+        assert!(s.dir.is_root(t).unwrap() && !s.dir.is_root(Tile::new(9, 80, 180)).unwrap());
+        assert!(s.dir.has_roots_below(Tile::ROOT).unwrap() && !s.dir.has_roots_below(t).unwrap());
+        let e = s.dir.get(Tile::ROOT).unwrap().unwrap();
         assert_eq!(s.read_ext(e).unwrap(), b"second");
         assert_eq!(
-            s.dir.root_of(Tile::new(16, 40 << 8, 90 << 8)),
+            s.dir.root_of(Tile::new(16, 40 << 8, 90 << 8)).unwrap(),
             Tile::new(8, 40, 90)
         );
-        assert_eq!(s.dir.root_of(Tile::new(16, 0, 0)), Tile::ROOT);
+        assert_eq!(s.dir.root_of(Tile::new(16, 0, 0)).unwrap(), Tile::ROOT);
         assert_eq!(
             s.idmap_get(NODE, 5_000_000_000).unwrap(),
             Tile::new(16, 5, 6)

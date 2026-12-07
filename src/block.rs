@@ -110,6 +110,11 @@ pub fn stamp_address(data: &mut [u8], addr: u64) -> Result<()> {
     Ok(())
 }
 
+/// Length of a block's header, its checksum included.
+pub fn header_len(data: &[u8]) -> Result<usize> {
+    Ok(header_end(data)? + 4)
+}
+
 /// Offset of the header checksum: after the frame table.
 fn header_end(data: &[u8]) -> Result<usize> {
     let mut rd = Rd::new(data.get(ADDR_AT + 8..).context("block header truncated")?);
