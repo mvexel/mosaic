@@ -1,7 +1,10 @@
 # Mosaic file format
 
-Version of this document: prototype 3 (`MOSAIC03`). The format is a research
-prototype. It will change, and files are not compatible across changes.
+Version of this document: 1.0 draft. Format version 1 is being frozen in
+phases; until 1.0 is declared, files written by one draft may not be
+readable by the next. Files of the research prototype
+(magic `MOSAIC03`) are not readable by version 1 and must be built again
+from their PBF.
 
 A Mosaic file holds one OpenStreetMap dataset: every node, way and relation
 with its tags and metadata. It differs from PBF in three ways:
@@ -103,14 +106,23 @@ removed.
 ## 3. Block encoding
 
 ```
-block   = version:u8 (1)  nframes:varint  frame-header*  frame-data*
-header  = id:u8  raw_len:varint  comp_len:varint
+block   = version:u8 (2)  address:u64  nframes:varint  frame-header*  header_sum:u32
+          frame-data*
+header  = id:u8  raw_len:varint  comp_len:varint  sum:u32
 ```
 
 Frame data follow in header order. `comp_len` is the stored length of a
 zstd frame, or 0 when the frame is stored uncompressed with length
-`raw_len`. Frames with no content are absent. A reader inflates only the
-frames it wants.
+`raw_len`. Frames with no content are absent, and a frame ID appears at
+most once. A reader inflates only the frames it wants.
+
+`address` is the block's address (section 1: tile and part number). A
+reader that follows a directory entry to a block checks that the block
+names that address. `sum` is the low 32 bits of XXH3-64 over the frame's
+stored bytes, checked whenever the frame is read; `header_sum` is the same
+over every byte of the block before it. Every byte of a block is thereby
+covered, and a reader that inflates two frames reads and checks only
+those two.
 
 Frame 15, the bounding boxes of the block's relations, is written first. A
 reader that wants the relations of an area reads a block's header and this
@@ -147,7 +159,9 @@ A closed way (first node equals last, at least two nodes) stores its
 repeated last node once: frames 7 and 8 hold `node count − 1` entries for it.
 
 Metadata frames hold five columns: version, timestamp (seconds since 1970),
-changeset, user ID, user name.
+changeset, user ID, user name. In a file with the feature `NO_METADATA`
+(section 4) the four metadata frames are absent, user names are not in the
+string table, and every element has version 0 and no other metadata.
 
 A coordinate of `−2³¹` in both columns means the node is not in the file.
 
@@ -197,24 +211,63 @@ its byte offset and byte length.
 
 ### Superblock
 
-| Bytes | Field |
-|------:|-------|
-| 8 | magic `MOSAIC03` |
-| 8 | generation |
-| 8 | end of file in bytes (end of the last extent in use) |
-| 8 | replication sequence number of the source, if known |
-| 8 | replication timestamp |
-| 12 × 7 | extents (offset u64, length u32) of: directory root, node ID map table, way ID map table, relation ID map table, free list, relation table, dangling reference table |
-| 8 × 3 | counts of nodes, ways, relations |
-| 4 | block weight bound |
-| 8 | XXH3-64 of all bytes before this field |
+| Offset | Bytes | Field |
+|-------:|------:|-------|
+| 0 | 8 | magic `89 4D 4F 53 41 49 43 0A` (`\x89MOSAIC\n`) |
+| 8 | 2 | major version, 1 |
+| 10 | 2 | minor version, 0 |
+| 12 | 4 | header length *h*: the bytes the checksum covers, 656 in 1.0 |
+| 16 | 8 × 3 | feature bits: compat, ro_compat, incompat |
+| 40 | 8 | generation |
+| 48 | 8 | end of file in bytes (end of the last extent in use) |
+| 56 | 8 | replication sequence number of the source, 0 if unknown |
+| 64 | 8 | replication timestamp, seconds since 1970, 0 if unknown |
+| 72 | 4 × 4 | bounding box of the data at build time: west, south, east, north (i32, 10⁻⁷ degree); west > east if empty |
+| 88 | 8 × 3 | counts of nodes, ways, relations |
+| 112 | 4 | block weight bound |
+| 116 | 1 | `refs_zmax`: relations homed at this zoom or above are in the reference index; 16 means all |
+| 117 | 3 | reserved, zero |
+| 120 | 13 × 16 | roots: offset u64, length u32, tree height u8 (slot 0 directory, 1–3 ID map tables of nodes, ways and relations, 4 free list, 5 relation table, 6 dangling reference table; the others zero) |
+| 328 | 2 + 256 | replication base URL: length u16, bytes |
+| 586 | 1 + 64 | program that wrote the file: length u8, bytes |
+| *h* | 8 | XXH3-64 of bytes 0 to *h* |
 
-A reader takes the slot with a valid checksum and the higher generation.
+The rest of the 4096-byte slot is zero. A later minor version only appends
+fields before the checksum and raises *h*; a reader reads the fields it
+knows and checks the checksum where *h* says.
+
+A reader takes the slot with a valid checksum and the higher generation. A
+slot with a valid checksum and a major version or an incompat bit the
+reader does not know means the file was written by a newer program: the
+reader refuses the file rather than fall back to the other slot.
+
+**Feature bits** follow the rule of ext4. An unknown `incompat` bit: do not
+open the file. An unknown `ro_compat` bit: read, but do not write. An
+unknown `compat` bit: ignore it. Every optional part of the format is one
+of these bits. Version 1.0 defines one:
+
+| Field | Bit | Name | Meaning |
+|-------|----:|------|---------|
+| incompat | 0 | `NO_METADATA` | no element carries metadata (section 3); a diff is applied without the version rule of section 6 |
+
+### Envelope
+
+Every extent other than a block (tables, ID map pages) is an envelope:
+
+```
+envelope = kind:u8  flags:u8  raw_len:varint  stored_len:varint  payload  checksum:u64
+```
+
+`flags` bit 0 says the payload is a zstd frame inflating to `raw_len`
+bytes; otherwise `stored_len` equals `raw_len`. The checksum is XXH3-64 of
+every byte before it. The kind names what the extent holds (1 directory
+root, 2 directory chunk, 3 ID map table, 4 ID map page, 5 free list, 6
+relation table, 7 dangling reference table), and a reader checks it. An
+extent may be longer than its envelope; the bytes after it are ignored.
 
 ### Tables
 
-A table is stored as `raw length:varint  compressed length:varint  zstd
-frame`. Its extent may be longer than these bytes.
+A table is the payload of an envelope.
 
 - **Directory.** Blocks are grouped into chunks by the upper bits of their
   tile's position in the quadtree (Morton code of the tile, left-aligned to
@@ -317,8 +370,9 @@ apply-changes`.
 - The free list, the page table of each ID map and the two reference tables
   are rewritten whole when they change. Their size, not the size of the
   diff, sets a floor on the bytes written per commit.
-- Element IDs must be non-negative. Node coordinates must be within
-  ±180° and ±90°.
+- Element IDs must be non-negative: files with negative IDs (from editors)
+  are refused at build. Node coordinates must be within ±180° and ±90°.
+- One version per element: history files are refused at build.
 - The bulk build needs input sorted by type and ID, as planet files and
   osmium output are. It keeps the coordinates of every node, 8 bytes each,
   in a mapped temporary file, and is fast only while that file fits in

@@ -13,6 +13,7 @@ use crate::batch::{Batch, Meta, Span, MEMBER_NODE, MEMBER_REL, MEMBER_WAY};
 use crate::tile::BBox;
 use crate::varint::{put_i, put_u, Rd};
 use anyhow::{bail, Context, Result};
+use xxhash_rust::xxh3::xxh3_64;
 
 pub const F_STR: usize = 0;
 pub const F_NT: usize = 1;
@@ -66,7 +67,70 @@ pub const M_GEOM: u32 = 64;
 pub const M_REFS: u32 = 128;
 pub const M_ALL: u32 = 255;
 
-const BLOCK_VERSION: u8 = 1;
+/// Block layout:
+///
+/// ```text
+/// block  = version:u8 (2)  address:u64  nframes:varint  frame*  header_sum:u32  frame-data*
+/// frame  = id:u8  raw_len:varint  comp_len:varint  sum:u32
+/// ```
+///
+/// `address` is the block's tile and part number, so a block read through a
+/// wrong pointer is caught. `sum` is the low half of XXH3-64 of the frame's
+/// stored bytes, checked when the frame is inflated, so a reader that
+/// inflates two frames of a block reads and checks only those two.
+/// `header_sum` is the same over every header byte before it.
+const BLOCK_VERSION: u8 = 2;
+/// Byte offset of the address in a block.
+const ADDR_AT: usize = 1;
+
+fn sum32(b: &[u8]) -> u32 {
+    xxh3_64(b) as u32
+}
+
+/// The address a block names in its header. The header checksum is not
+/// checked here; the decoder checks it.
+pub fn block_address(data: &[u8]) -> Result<u64> {
+    if data.first() != Some(&BLOCK_VERSION) {
+        bail!("not a block, or a block of an unknown version");
+    }
+    let a = data
+        .get(ADDR_AT..ADDR_AT + 8)
+        .context("block header truncated")?;
+    Ok(u64::from_le_bytes(a.try_into()?))
+}
+
+/// Write `addr` into an encoded block and seal its header again. A block is
+/// encoded before an update knows which address it will take.
+pub fn stamp_address(data: &mut [u8], addr: u64) -> Result<()> {
+    block_address(data)?;
+    data[ADDR_AT..ADDR_AT + 8].copy_from_slice(&addr.to_le_bytes());
+    let end = header_end(data)?;
+    let h = sum32(&data[..end]);
+    data[end..end + 4].copy_from_slice(&h.to_le_bytes());
+    Ok(())
+}
+
+/// Offset of the header checksum: after the frame table.
+fn header_end(data: &[u8]) -> Result<usize> {
+    let mut rd = Rd::new(data.get(ADDR_AT + 8..).context("block header truncated")?);
+    let n = rd.get_u() as usize;
+    if n > NFRAMES {
+        bail!("block header: {n} frames");
+    }
+    for _ in 0..n {
+        rd.get_u8();
+        rd.get_u();
+        rd.get_u();
+        for _ in 0..4 {
+            rd.get_u8();
+        }
+    }
+    let end = ADDR_AT + 8 + rd.pos();
+    if rd.err || end + 4 > data.len() {
+        bail!("block header truncated");
+    }
+    Ok(end)
+}
 
 pub struct Encoder {
     cctx: zstd::bulk::Compressor<'static>,
@@ -75,12 +139,16 @@ pub struct Encoder {
     used: Vec<u32>,
     raw: Vec<u8>,
     payload: Vec<u8>,
-    table: Vec<(u8, u32, u32)>,
+    table: Vec<(u8, u32, u32, u32)>,
     nt: Vec<u32>,
     nu: Vec<u32>,
     /// Stored bytes per frame kind, accumulated over every block encoded.
     pub frame_bytes: [u64; NFRAMES],
     pub frame_raw: [u64; NFRAMES],
+    /// Write the metadata frames. Off for a file without metadata
+    /// (`INCOMPAT_NO_METADATA`): the frames are absent and user names are
+    /// not in the string table.
+    pub meta: bool,
 }
 
 impl Encoder {
@@ -97,6 +165,7 @@ impl Encoder {
             nu: Vec::new(),
             frame_bytes: [0; NFRAMES],
             frame_raw: [0; NFRAMES],
+            meta: true,
         })
     }
 
@@ -129,7 +198,8 @@ impl Encoder {
         } else {
             (self.payload.len() - start) as u32
         };
-        self.table.push((id as u8, raw_len as u32, comp_len));
+        let sum = sum32(&self.payload[start..]);
+        self.table.push((id as u8, raw_len as u32, comp_len, sum));
         self.frame_bytes[id] += (self.payload.len() - start) as u64;
         self.frame_raw[id] += raw_len as u64;
         self.raw.clear();
@@ -226,7 +296,9 @@ impl Encoder {
         self.used.clear();
         for &r in nodes {
             let r = r as usize;
-            self.bump(b.n_meta[r].user);
+            if self.meta {
+                self.bump(b.n_meta[r].user);
+            }
             for i in b.n_tag[r].range() {
                 self.bump(b.nt_key[i]);
                 self.bump(b.nt_val[i]);
@@ -234,7 +306,9 @@ impl Encoder {
         }
         for &r in ways {
             let r = r as usize;
-            self.bump(b.w_meta[r].user);
+            if self.meta {
+                self.bump(b.w_meta[r].user);
+            }
             for i in b.w_tag[r].range() {
                 self.bump(b.wt_key[i]);
                 self.bump(b.wt_val[i]);
@@ -242,7 +316,9 @@ impl Encoder {
         }
         for &r in rels {
             let r = r as usize;
-            self.bump(b.r_meta[r].user);
+            if self.meta {
+                self.bump(b.r_meta[r].user);
+            }
             for i in b.r_tag[r].range() {
                 self.bump(b.rt_key[i]);
                 self.bump(b.rt_val[i]);
@@ -251,11 +327,14 @@ impl Encoder {
                 self.bump(b.m_role[m]);
             }
         }
+        // Ties are broken by the strings themselves, not by their numbers in
+        // the batch: those depend on the order in which rows arrived, which
+        // a parallel build does not fix. This keeps builds reproducible.
         let mut used = std::mem::take(&mut self.used);
         used.sort_unstable_by(|&a, &c| {
             self.count[c as usize]
                 .cmp(&self.count[a as usize])
-                .then(a.cmp(&c))
+                .then_with(|| b.strings.get(a).cmp(b.strings.get(c)))
         });
         self.local[0] = 0;
         for (i, &sid) in used.iter().enumerate() {
@@ -334,8 +413,10 @@ impl Encoder {
                 );
                 self.finish_frame(F_NT_TAGS)?;
             }
-            self.put_meta(rows.iter().map(|&r| &b.n_meta[r as usize]));
-            self.finish_frame(f_meta)?;
+            if self.meta {
+                self.put_meta(rows.iter().map(|&r| &b.n_meta[r as usize]));
+                self.finish_frame(f_meta)?;
+            }
         }
         self.nt = nt;
         self.nu = nu;
@@ -390,8 +471,10 @@ impl Encoder {
                 &b.wt_val,
             );
             self.finish_frame(F_W_TAGS)?;
-            self.put_meta(ways.iter().map(|&r| &b.w_meta[r as usize]));
-            self.finish_frame(F_W_META)?;
+            if self.meta {
+                self.put_meta(ways.iter().map(|&r| &b.w_meta[r as usize]));
+                self.finish_frame(F_W_META)?;
+            }
         }
 
         if !rels.is_empty() {
@@ -454,8 +537,10 @@ impl Encoder {
                 &b.rt_val,
             );
             self.finish_frame(F_R_TAGS)?;
-            self.put_meta(rels.iter().map(|&r| &b.r_meta[r as usize]));
-            self.finish_frame(F_R_META)?;
+            if self.meta {
+                self.put_meta(rels.iter().map(|&r| &b.r_meta[r as usize]));
+                self.finish_frame(F_R_META)?;
+            }
         }
 
         for &sid in &used {
@@ -464,13 +549,19 @@ impl Encoder {
         used.clear();
         self.used = used;
 
+        // The address is zero until the caller stamps it (`stamp_address`).
+        let start = out.len();
         out.push(BLOCK_VERSION);
+        out.extend_from_slice(&0u64.to_le_bytes());
         put_u(out, self.table.len() as u64);
-        for &(id, raw_len, comp_len) in &self.table {
+        for &(id, raw_len, comp_len, sum) in &self.table {
             out.push(id);
             put_u(out, raw_len as u64);
             put_u(out, comp_len as u64);
+            out.extend_from_slice(&sum.to_le_bytes());
         }
+        let h = sum32(&out[start..]);
+        out.extend_from_slice(&h.to_le_bytes());
         out.extend_from_slice(&self.payload);
         Ok(())
     }
@@ -501,6 +592,7 @@ struct FrameRef {
     off: usize,
     raw_len: usize,
     comp_len: usize,
+    sum: u32,
     present: bool,
 }
 
@@ -521,6 +613,9 @@ impl Decoder {
         if rd.get_u8() != BLOCK_VERSION {
             bail!("unknown block version");
         }
+        for _ in 0..8 {
+            rd.get_u8();
+        }
         let nframes = rd.get_u() as usize;
         if nframes > NFRAMES {
             bail!("block header: {nframes} frames");
@@ -531,19 +626,32 @@ impl Decoder {
             let id = rd.get_u8() as usize;
             let raw_len = rd.get_u() as usize;
             let comp_len = rd.get_u() as usize;
-            if id >= NFRAMES || raw_len > (1 << 31) {
+            let mut sum = [0u8; 4];
+            for x in sum.iter_mut() {
+                *x = rd.get_u8();
+            }
+            if id >= NFRAMES || raw_len > (1 << 31) || frames[id].present {
                 bail!("block header: bad frame");
             }
             frames[id] = FrameRef {
                 off: 0,
                 raw_len,
                 comp_len,
+                sum: u32::from_le_bytes(sum),
                 present: true,
             };
             *slot = id;
         }
+        let end = rd.pos();
+        let mut sum = [0u8; 4];
+        for x in sum.iter_mut() {
+            *x = rd.get_u8();
+        }
         if rd.err {
             bail!("block header truncated");
+        }
+        if u32::from_le_bytes(sum) != sum32(&data[..end]) {
+            bail!("block header checksum mismatch");
         }
         let mut off = rd.pos();
         for &id in order.iter().take(nframes) {
@@ -629,6 +737,9 @@ impl Decoder {
             .checked_add(stored_len)
             .context("block frame out of bounds")?;
         let src = data.get(f.off..end).context("block frame out of bounds")?;
+        if sum32(src) != f.sum {
+            bail!("block frame {} ({}): checksum mismatch", id, FRAME_NAMES[id]);
+        }
         if f.comp_len == 0 {
             buf.extend_from_slice(src);
         } else {
@@ -755,7 +866,7 @@ impl Decoder {
                 )?;
                 self.bufs[ft] = buf;
             }
-            if meta {
+            if meta && frames[f_meta].present {
                 self.inflate(data, frames[f_meta], f_meta)?;
                 decode_meta(&self.bufs[f_meta], &mut dst.n_meta[base..], &self.local)?;
             }
@@ -891,7 +1002,7 @@ impl Decoder {
                 )?;
                 self.bufs[F_W_TAGS] = buf;
             }
-            if meta {
+            if meta && frames[F_W_META].present {
                 self.inflate(data, frames[F_W_META], F_W_META)?;
                 decode_meta(&self.bufs[F_W_META], &mut dst.w_meta[base..], &self.local)?;
             }
@@ -1034,7 +1145,7 @@ impl Decoder {
                 )?;
                 self.bufs[F_R_TAGS] = buf;
             }
-            if meta {
+            if meta && frames[F_R_META].present {
                 self.inflate(data, frames[F_R_META], F_R_META)?;
                 decode_meta(&self.bufs[F_R_META], &mut dst.r_meta[base..], &self.local)?;
             }
@@ -1240,6 +1351,108 @@ mod tests {
             let _ = dec.rel_boxes(&bad, &mut boxes);
             let _ = dec.rel_boxes(&out[..i], &mut boxes);
         }
+    }
+
+    /// Every byte of a block is covered by a checksum: the header by its
+    /// own, each frame by the one in the header. A damaged byte anywhere is
+    /// an error, never different elements.
+    #[test]
+    fn every_damaged_byte_is_caught() {
+        let b = sample();
+        let mut enc = Encoder::new(3).unwrap();
+        let mut out = Vec::new();
+        enc.encode(&b, &[0, 1, 2], &[0, 1], &[0], &mut out).unwrap();
+        stamp_address(&mut out, 0x0003_0000_0005_0006).unwrap();
+        let mut dec = Decoder::new().unwrap();
+        let mut d = Batch::new();
+        dec.decode(&out, M_ALL, &mut d).unwrap();
+        for i in 0..out.len() {
+            for bit in [0x01u8, 0x80] {
+                let mut bad = out.clone();
+                bad[i] ^= bit;
+                // `decode` reads every frame but the relation boxes, which
+                // `rel_boxes` reads.
+                let mut d = Batch::new();
+                let mut boxes = Vec::new();
+                assert!(
+                    dec.decode(&bad, M_ALL, &mut d).is_err()
+                        || dec.rel_boxes(&bad, &mut boxes).is_err(),
+                    "byte {i} of {} flipped went unnoticed",
+                    out.len()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn stamped_address() {
+        let b = sample();
+        let mut enc = Encoder::new(3).unwrap();
+        let mut out = Vec::new();
+        enc.encode(&b, &[0, 1, 2], &[0, 1], &[0], &mut out).unwrap();
+        assert_eq!(block_address(&out).unwrap(), 0);
+        let addr = crate::tile::Tile::new(12, 1000, 2000).with_part(3).0;
+        stamp_address(&mut out, addr).unwrap();
+        assert_eq!(block_address(&out).unwrap(), addr);
+        let mut dec = Decoder::new().unwrap();
+        let mut d = Batch::new();
+        assert_eq!(dec.decode(&out, M_ALL, &mut d).unwrap().rels, 1);
+        // A block of another version is not mistaken for one.
+        let mut old = out.clone();
+        old[0] = 1;
+        assert!(block_address(&old).is_err());
+        assert!(dec.decode(&old, M_ALL, &mut d).is_err());
+    }
+
+    /// Without metadata the metadata frames and the user names are absent,
+    /// and the elements decode with empty metadata.
+    #[test]
+    fn no_metadata_blocks() {
+        let b = sample();
+        let mut enc = Encoder::new(3).unwrap();
+        let mut with = Vec::new();
+        enc.encode(&b, &[0, 1, 2], &[0, 1], &[0], &mut with).unwrap();
+        enc.meta = false;
+        let mut without = Vec::new();
+        enc.encode(&b, &[0, 1, 2], &[0, 1], &[0], &mut without).unwrap();
+        assert!(without.len() < with.len());
+        let mut dec = Decoder::new().unwrap();
+        let (frames, _) = dec.header(&without).unwrap();
+        for f in [F_NT_META, F_NU_META, F_W_META, F_R_META] {
+            assert!(!frames[f].present, "{}", FRAME_NAMES[f]);
+        }
+        let mut d = Batch::new();
+        dec.decode(&without, M_ALL, &mut d).unwrap();
+        assert_eq!(d.n_id, vec![11, 10, 15]);
+        assert!(d.n_meta.iter().chain(&d.w_meta).chain(&d.r_meta).all(|m| m.version == 0 && m.user == 0));
+        assert!(d.strings.len() < b.strings.len(), "user name stored");
+    }
+
+    /// A block depends on its elements, not on the order in which their
+    /// strings were interned: a parallel build interns in whatever order
+    /// rows arrive, and builds must still be byte-identical.
+    #[test]
+    fn encoding_ignores_intern_order() {
+        fn batch(order: &[&[u8]]) -> Batch {
+            let mut b = Batch::new();
+            for s in order {
+                b.strings.intern(s);
+            }
+            let k = b.strings.intern(b"amenity");
+            let (x, y) = (b.strings.intern(b"cafe"), b.strings.intern(b"bench"));
+            b.push_node(1, 10, 20, Meta::default());
+            b.push_node_tag(k, x);
+            b.push_node(2, 30, 40, Meta::default());
+            b.push_node_tag(k, y);
+            b
+        }
+        let mut enc = Encoder::new(3).unwrap();
+        let (mut one, mut two) = (Vec::new(), Vec::new());
+        let a = batch(&[b"cafe", b"bench"]);
+        let c = batch(&[b"bench", b"cafe"]);
+        enc.encode(&a, &[0, 1], &[], &[], &mut one).unwrap();
+        enc.encode(&c, &[0, 1], &[], &[], &mut two).unwrap();
+        assert_eq!(one, two);
     }
 
     /// Found on the United States: a block whose ways deflate to far less

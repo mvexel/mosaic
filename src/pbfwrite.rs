@@ -7,6 +7,8 @@
 
 use crate::batch::{Batch, Intern};
 use crate::spill::{Spill, Workers};
+use crate::store::Super;
+use crate::tile::BBox;
 use anyhow::{Context, Result};
 use flate2::write::ZlibEncoder;
 use flate2::Compression;
@@ -86,8 +88,33 @@ fn info(buf: &mut Vec<u8>, m: &crate::batch::Meta, user: u32) {
     field_bytes(buf, 4, &i);
 }
 
+/// What the OSMHeader of an output says, and whether elements carry
+/// metadata.
+#[derive(Clone, Debug)]
+pub struct PbfHeader {
+    /// Write `Info`/`DenseInfo`. Off for a file without metadata.
+    pub meta: bool,
+    pub bbox: Option<BBox>,
+    pub repl_seq: i64,
+    pub repl_ts: i64,
+    pub repl_url: String,
+}
+
+impl PbfHeader {
+    /// The header of a PBF written from a whole Mosaic file.
+    pub fn of(sb: &Super) -> PbfHeader {
+        PbfHeader {
+            meta: sb.has_metadata(),
+            bbox: (!sb.bbox.is_empty()).then_some(sb.bbox),
+            repl_seq: sb.repl_seq,
+            repl_ts: sb.repl_ts,
+            repl_url: sb.repl_url.clone(),
+        }
+    }
+}
+
 /// One PrimitiveBlock holding the given rows of one element type.
-fn primitive_block(b: &Batch, kind: u8, rows: &[u32]) -> Vec<u8> {
+fn primitive_block(b: &Batch, kind: u8, rows: &[u32], meta: bool) -> Vec<u8> {
     let mut st = Table::new();
     let mut group = Vec::new();
     match kind {
@@ -113,6 +140,9 @@ fn primitive_block(b: &Batch, kind: u8, rows: &[u32]) -> Vec<u8> {
                     any_tags = true;
                 }
                 pv(&mut kv, 0);
+                if !meta {
+                    continue;
+                }
                 let m = &b.n_meta[r];
                 pv(&mut ver, m.version as i32 as i64 as u64);
                 pv(&mut ts, zz(m.ts as i64 - pts));
@@ -133,7 +163,9 @@ fn primitive_block(b: &Batch, kind: u8, rows: &[u32]) -> Vec<u8> {
             field_bytes(&mut di, 5, &usr);
             let mut dense = Vec::new();
             field_bytes(&mut dense, 1, &ids);
-            field_bytes(&mut dense, 5, &di);
+            if meta {
+                field_bytes(&mut dense, 5, &di);
+            }
             field_bytes(&mut dense, 8, &lats);
             field_bytes(&mut dense, 9, &lons);
             if any_tags {
@@ -155,8 +187,10 @@ fn primitive_block(b: &Batch, kind: u8, rows: &[u32]) -> Vec<u8> {
                     field_bytes(&mut w, 2, &ks);
                     field_bytes(&mut w, 3, &vs);
                 }
-                let user = st.get(b.w_meta[ru].user);
-                info(&mut w, &b.w_meta[ru], user);
+                if meta {
+                    let user = st.get(b.w_meta[ru].user);
+                    info(&mut w, &b.w_meta[ru], user);
+                }
                 let mut refs = Vec::new();
                 let mut p = 0i64;
                 for &id in b.way_refs(r) {
@@ -183,8 +217,10 @@ fn primitive_block(b: &Batch, kind: u8, rows: &[u32]) -> Vec<u8> {
                     field_bytes(&mut m, 2, &ks);
                     field_bytes(&mut m, 3, &vs);
                 }
-                let user = st.get(b.r_meta[ru].user);
-                info(&mut m, &b.r_meta[ru], user);
+                if meta {
+                    let user = st.get(b.r_meta[ru].user);
+                    info(&mut m, &b.r_meta[ru], user);
+                }
                 let (mut roles, mut ids, mut types) = (Vec::new(), Vec::new(), Vec::new());
                 let mut p = 0i64;
                 for i in b.r_mem[ru].range() {
@@ -226,12 +262,30 @@ fn blob(ty: &str, raw: &[u8]) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-fn header_blob() -> Result<Vec<u8>> {
+fn header_blob(hd: &PbfHeader) -> Result<Vec<u8>> {
     let mut h = Vec::new();
+    if let Some(bb) = hd.bbox {
+        // HeaderBBox: left, right, top, bottom in nanodegrees.
+        let mut b = Vec::new();
+        field_varint(&mut b, 1, zz(bb.min_lon as i64 * 100));
+        field_varint(&mut b, 2, zz(bb.max_lon as i64 * 100));
+        field_varint(&mut b, 3, zz(bb.max_lat as i64 * 100));
+        field_varint(&mut b, 4, zz(bb.min_lat as i64 * 100));
+        field_bytes(&mut h, 1, &b);
+    }
     field_bytes(&mut h, 4, b"OsmSchema-V0.6");
     field_bytes(&mut h, 4, b"DenseNodes");
     field_bytes(&mut h, 5, b"Sort.Type_then_ID");
-    field_bytes(&mut h, 16, b"mosaic-prototype");
+    field_bytes(&mut h, 16, crate::store::creator().as_bytes());
+    if hd.repl_ts != 0 {
+        field_varint(&mut h, 32, hd.repl_ts as u64);
+    }
+    if hd.repl_seq != 0 {
+        field_varint(&mut h, 33, hd.repl_seq as u64);
+    }
+    if !hd.repl_url.is_empty() {
+        field_bytes(&mut h, 34, hd.repl_url.as_bytes());
+    }
     blob("OSMHeader", &h)
 }
 
@@ -240,14 +294,16 @@ const BUCKET_SHIFT: u32 = 24;
 const ENTITIES_PER_BLOCK: usize = 8000;
 
 pub struct PbfSink {
+    header: PbfHeader,
     spill: Spill,
     workers: Workers,
     limit: usize,
 }
 
 impl PbfSink {
-    pub fn new(tmp: &Path) -> Result<PbfSink> {
+    pub fn new(tmp: &Path, header: PbfHeader) -> Result<PbfSink> {
         Ok(PbfSink {
+            header,
             spill: Spill::create(tmp, "pbfsink")?,
             workers: Workers::new(2 << 30)?,
             limit: 512 << 10,
@@ -298,7 +354,7 @@ impl PbfSink {
             1 << 20,
             File::create(out).with_context(|| format!("create {}", out.display()))?,
         );
-        f.write_all(&header_blob()?).context("write header")?;
+        f.write_all(&header_blob(&self.header)?).context("write header")?;
         let mut counts = [0u64; 3];
         let threads = rayon::current_num_threads().max(1);
         for group in parts.chunks(threads) {
@@ -318,7 +374,7 @@ impl PbfSink {
                     rows.dedup_by_key(|r| ids[*r as usize]);
                     let blobs = rows
                         .chunks(ENTITIES_PER_BLOCK)
-                        .map(|c| blob("OSMData", &primitive_block(&b, kind, c)))
+                        .map(|c| blob("OSMData", &primitive_block(&b, kind, c, self.header.meta)))
                         .collect::<Result<Vec<_>>>()?;
                     Ok((kind as usize, rows.len() as u64, blobs))
                 })

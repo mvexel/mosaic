@@ -241,7 +241,7 @@ impl<'a> Applier<'a> {
         if !self.blocks.contains_key(&root) {
             let blk = match self.store.dir.get(root) {
                 Some(ext) => {
-                    let bytes = self.store.bytes(ext)?;
+                    let bytes = self.store.block(root, ext)?;
                     self.stats.blocks_loaded += 1;
                     self.stats.bytes_loaded += ext.len as u64;
                     EditBlock::from_bytes(Some(&bytes), &mut self.dec)?
@@ -544,7 +544,7 @@ impl<'a> Applier<'a> {
                     };
                     let dec = dec.as_mut().map_err(|e| anyhow::anyhow!("{e}"))?;
                     b.clear();
-                    dec.decode(&store.bytes(ext)?, M_W | M_REFS, b)?;
+                    dec.decode(&store.block(root, ext)?, M_W | M_REFS, b)?;
                     let mut v = Vec::new();
                     for row in 0..b.w_id.len() as u32 {
                         let id = b.w_id[row as usize];
@@ -863,7 +863,7 @@ impl<'a> Applier<'a> {
                     };
                     let dec = dec.as_mut().map_err(|e| anyhow::anyhow!("{e}"))?;
                     b.clear();
-                    dec.decode(&store.bytes(ext)?, M_R, b)?;
+                    dec.decode(&store.block(root, ext)?, M_R, b)?;
                     let mut v = Vec::new();
                     for row in 0..b.r_id.len() as u32 {
                         let id = b.r_id[row as usize];
@@ -918,12 +918,14 @@ impl<'a> Applier<'a> {
         // stays at the old address.
         type Out = Vec<(Tile, u32, Vec<u8>, Vec<(usize, i64)>)>;
         let dir = &self.store.dir;
+        let has_meta = self.store.sb.has_metadata();
         let outs: Vec<Result<(Tile, Out)>> = dirty
             .par_iter()
             .map_init(
                 || Encoder::new(3),
                 |enc, (addr, blk)| {
                     let enc = enc.as_mut().map_err(|e| anyhow::anyhow!("{e}"))?;
+                    enc.meta = has_meta;
                     let b = &blk.batch;
                     let tile = addr.tile();
                     let mut items = items_of_rows(b, &blk.rows[0], &blk.rows[1], &blk.rows[2]);
@@ -962,7 +964,7 @@ impl<'a> Applier<'a> {
                 self.stats.splits += 1;
             }
             let mut kept = false;
-            for (t, piece, bytes, ids) in out {
+            for (t, piece, mut bytes, ids) in out {
                 let dest = if t != tile {
                     if piece > u16::MAX as u32 {
                         bail!("tile {t:?} needs more than {} blocks", u16::MAX);
@@ -973,6 +975,7 @@ impl<'a> Applier<'a> {
                 } else {
                     self.new_part(tile)?
                 };
+                crate::block::stamp_address(&mut bytes, dest.0)?;
                 let ext = self.store.write_new(&bytes, 0)?;
                 self.stats.blocks_written += 1;
                 self.stats.block_bytes_written += bytes.len() as u64;

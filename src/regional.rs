@@ -138,7 +138,7 @@ fn present(store: &mut Store, ty: usize, ids: &mut Vec<i64>) -> Result<HashSet<i
                 };
                 let dec = dec.as_mut().map_err(|e| anyhow::anyhow!("{e}"))?;
                 b.clear();
-                dec.decode(&store.bytes(ext)?, mask, b)?;
+                dec.decode(&store.block(*root, ext)?, mask, b)?;
                 let have: &[i64] = match ty {
                     NODE => &b.n_id,
                     WAY => &b.w_id,

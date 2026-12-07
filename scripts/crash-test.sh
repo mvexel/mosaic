@@ -16,7 +16,7 @@ mkdir -p "$W"
 dig() { "$M" digest "$1" | sed 's/^generation [0-9]* //'; }
 cp "$FILE" "$W/b.mosaic"
 A=$(dig "$FILE")
-N=$("$M" apply "$W/b.mosaic" "$DIFF" | head -1 | cut -f34)
+N=$("$M" apply "$W/b.mosaic" "$DIFF" | sed -n 1p | cut -f34)
 B=$(dig "$W/b.mosaic")
 [ "$A" != "$B" ] || { echo "the diff changes nothing"; exit 2; }
 echo "an undisturbed apply makes $N writes"

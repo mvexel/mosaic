@@ -41,6 +41,9 @@ struct Model {
     next_id: [i64; 3],
     ghosts: [Vec<i64>; 3],
     ts: u32,
+    /// The file keeps metadata. Without it the file cannot tell an old
+    /// version from a new one, so the diffs hold no stale versions.
+    meta: bool,
 }
 
 impl Model {
@@ -180,7 +183,7 @@ fn diff(rng: &mut Rng, m: &mut Model, ops: usize) -> Vec<Change> {
             Some(id) => {
                 let prev = m.el[&(kind, id)].clone();
                 c = prev.clone();
-                let stale = rng.chance(4) && prev.version > 1;
+                let stale = m.meta && rng.chance(4) && prev.version > 1;
                 let v = if stale {
                     prev.version - 1
                 } else {
@@ -289,9 +292,9 @@ fn read_all(store: &Store) -> BTreeMap<(u8, i64), Change> {
     let mut out = BTreeMap::new();
     let mut dec = Decoder::new().unwrap();
     let s = |b: &Batch, id: u32| String::from_utf8(b.strings.get(id).to_vec()).unwrap();
-    for (_, ext) in store.dir.iter() {
+    for (addr, ext) in store.dir.iter() {
         let mut b = Batch::new();
-        dec.decode(&store.bytes(ext).unwrap(), M_ALL, &mut b)
+        dec.decode(&store.block(addr, ext).unwrap(), M_ALL, &mut b)
             .unwrap();
         for r in 0..b.n_id.len() {
             let m = b.n_meta[r];
@@ -359,6 +362,10 @@ fn read_all(store: &Store) -> BTreeMap<(u8, i64), Change> {
 }
 
 fn run(seed: u64, rounds: usize, ops: usize, weight: u32) {
+    run_with(seed, rounds, ops, weight, true)
+}
+
+fn run_with(seed: u64, rounds: usize, ops: usize, weight: u32, meta: bool) {
     let dir = std::env::temp_dir().join(format!("mosaic-apply-{}-{seed}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("t.mosaic");
@@ -368,9 +375,13 @@ fn run(seed: u64, rounds: usize, ops: usize, weight: u32) {
         next_id: [100, 100, 100],
         ghosts: Default::default(),
         ts: 1_700_000_000,
+        meta,
     };
     let mut store = Store::create(&path, weight).unwrap();
     store.sync = false;
+    if !meta {
+        store.sb.incompat |= crate::store::INCOMPAT_NO_METADATA;
+    }
     store.commit().unwrap();
     let mut blocks_max = 0;
     let mut seen = [0u64; 6];
@@ -407,6 +418,10 @@ fn run(seed: u64, rounds: usize, ops: usize, weight: u32) {
                 if c.kind != 0 {
                     c.lon = 0;
                     c.lat = 0;
+                }
+                if !meta {
+                    (c.version, c.ts, c.cs, c.uid) = (0, 0, 0, 0);
+                    c.user.clear();
                 }
                 (*k, c)
             })
@@ -454,6 +469,10 @@ fn run(seed: u64, rounds: usize, ops: usize, weight: u32) {
     if weight > 10_000 {
         seen[2] = seen[2].max(1);
     }
+    if !meta {
+        // Nothing is refused without versions in the file.
+        seen[3] = seen[3].max(1);
+    }
     assert!(seen.iter().all(|&v| v > 0), "paths not exercised: {seen:?}");
     eprintln!("seed {seed}: patched ways, patched relations, splits, refused, max dangling, max relation pairs = {seen:?}; tiles with several blocks, most blocks of a tile, blocks opened below one = {parts:?}; {} elements, {blocks_max} blocks", model.el.len());
     if weight < 1000 {
@@ -481,4 +500,9 @@ fn random_diffs_large_blocks() {
 #[test]
 fn random_diffs_tiny_diffs() {
     run(11, 150, 6, 2000);
+}
+
+#[test]
+fn random_diffs_without_metadata() {
+    run_with(5, 40, 120, 600, false);
 }

@@ -161,7 +161,7 @@ impl NodeIndexWriter {
     pub fn append(&mut self, ids: &[i64], xy: &[[i32; 2]]) -> Result<()> {
         for &id in ids {
             if id < 0 {
-                bail!("node {id}: negative IDs are not supported");
+                bail!("node {id}: negative IDs (as in files from editors such as JOSM) are not supported");
             }
             if id <= self.last {
                 self.sorted = false;

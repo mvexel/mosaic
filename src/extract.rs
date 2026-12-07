@@ -115,10 +115,10 @@ pub fn extract(store: &mut Store, bbox: &BBox, sink: &PbfSink) -> Result<Extract
             .par_iter()
             .map_init(
                 || (Decoder::new(), Batch::new(), Vec::new()),
-                |(dec, b, boxes), (_, ext)| {
+                |(dec, b, boxes), (addr, ext)| {
                     let dec = dec.as_mut().map_err(|e| anyhow::anyhow!("{e}"))?;
                     b.clear();
-                    let data = store.bytes(*ext)?;
+                    let data = store.block(*addr, *ext)?;
                     // Relations are inflated only if one of them can reach
                     // into the box.
                     let peek = dec.rel_boxes(&data, boxes)?;
@@ -208,7 +208,7 @@ pub fn extract(store: &mut Store, bbox: &BBox, sink: &PbfSink) -> Result<Extract
                     };
                     let dec = dec.as_mut().map_err(|e| anyhow::anyhow!("{e}"))?;
                     b.clear();
-                    let d = dec.decode(&store.bytes(ext)?, M_NT | M_NU | M_TAGS | M_META, b)?;
+                    let d = dec.decode(&store.block(*t, ext)?, M_NT | M_NU | M_TAGS | M_META, b)?;
                     let rows: Vec<u32> = (0..b.n_id.len() as u32)
                         .filter(|&r| ids.binary_search(&b.n_id[r as usize]).is_ok())
                         .collect();
@@ -237,7 +237,7 @@ pub fn extract(store: &mut Store, bbox: &BBox, sink: &PbfSink) -> Result<Extract
                 continue;
             };
             b.clear();
-            st.parent_bytes_read += dec.decode(&store.bytes(ext)?, M_ALL, &mut b)?.bytes;
+            st.parent_bytes_read += dec.decode(&store.block(root, ext)?, M_ALL, &mut b)?.bytes;
             if let Some(row) = (0..b.r_id.len() as u32).find(|&r| b.r_id[r as usize] == p) {
                 sink.add(&b, &[], &[], &[row])?;
                 st.parent_relations += 1;
@@ -255,10 +255,10 @@ pub fn export(store: &Store, sink: &PbfSink) -> Result<()> {
         .par_iter()
         .map_init(
             || (Decoder::new(), Batch::new()),
-            |(dec, b), (_, ext)| -> Result<()> {
+            |(dec, b), (addr, ext)| -> Result<()> {
                 let dec = dec.as_mut().map_err(|e| anyhow::anyhow!("{e}"))?;
                 b.clear();
-                dec.decode(&store.bytes(*ext)?, M_ALL, b)?;
+                dec.decode(&store.block(*addr, *ext)?, M_ALL, b)?;
                 let n: Vec<u32> = (0..b.n_id.len() as u32).collect();
                 let w: Vec<u32> = (0..b.w_id.len() as u32).collect();
                 let r: Vec<u32> = (0..b.r_id.len() as u32).collect();

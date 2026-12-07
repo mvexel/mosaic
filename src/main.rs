@@ -11,6 +11,7 @@ mod apply_tests;
 mod batch;
 mod block;
 mod build;
+mod envelope;
 mod extract;
 mod nodeidx;
 mod osc;
@@ -427,7 +428,8 @@ fn main() -> Result<()> {
             let cpu0 = util::cpu_seconds();
             let t0 = Instant::now();
             let store = store::Store::open(&file, false)?;
-            let sink = pbfwrite::PbfSink::new(&tmp_dir(tmp, &output))?;
+            let header = pbfwrite::PbfHeader::of(&store.sb);
+            let sink = pbfwrite::PbfSink::new(&tmp_dir(tmp, &output), header)?;
             extract::export(&store, &sink)?;
             let counts = sink.finish(&output)?;
             println!("exported {counts:?} elements");
@@ -449,7 +451,11 @@ fn main() -> Result<()> {
             let t0 = Instant::now();
             let mut store = store::Store::open(&file, false)?;
             let t_open = t0.elapsed().as_secs_f64();
-            let sink = pbfwrite::PbfSink::new(&tmp_dir(tmp, &output))?;
+            let header = pbfwrite::PbfHeader {
+                bbox: Some(bbox),
+                ..pbfwrite::PbfHeader::of(&store.sb)
+            };
+            let sink = pbfwrite::PbfSink::new(&tmp_dir(tmp, &output), header)?;
             let st = extract::extract(&mut store, &bbox, &sink)?;
             let t_select = t0.elapsed().as_secs_f64();
             let counts = sink.finish(&output)?;

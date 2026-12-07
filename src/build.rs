@@ -93,6 +93,9 @@ struct NodeOut {
     xy: Vec<[i32; 2]>,
     runs: Vec<(i64, Tile)>,
     tagged: u64,
+    /// Nodes that carry metadata (a version other than zero).
+    with_meta: u64,
+    bbox: BBox,
 }
 
 fn node_block(
@@ -106,11 +109,14 @@ fn node_block(
         xy: Vec::with_capacity(8000),
         runs: Vec::new(),
         tagged: 0,
+        with_meta: 0,
+        bbox: BBox::EMPTY,
     };
     let mut last = (Tile::ABSENT, u64::MAX);
     let mut note = |out: &mut NodeOut, id: i64, lon: i32, lat: i32, home: Tile| {
         out.ids.push(id);
         out.xy.push([lon, lat]);
+        out.bbox.add(lon, lat);
         let page = id as u64 >> PAGE_BITS;
         if home != last.0 || page != last.1 {
             out.runs.push((id, home));
@@ -137,6 +143,7 @@ fn node_block(
                 None => Meta::default(),
             };
             let b = &mut w.batches[i];
+            out.with_meta += (meta.version != 0) as u64;
             b.push_node(id, lon, lat, meta);
             let mut any = false;
             for (k, v) in n.tags() {
@@ -166,6 +173,7 @@ fn node_block(
                 user,
             };
             let b = &mut w.batches[i];
+            out.with_meta += (meta.version != 0) as u64;
             b.push_node(id, lon, lat, meta);
             let mut any = false;
             for (k, v) in n.tags() {
@@ -186,6 +194,7 @@ fn node_block(
 struct WayOut {
     runs: Vec<(i64, Tile)>,
     count: u64,
+    with_meta: u64,
     refs: u64,
     missing: u64,
     /// (missing node, way).
@@ -247,6 +256,7 @@ fn way_block(
                 user,
             };
             let b = &mut w.batches[i];
+            out.with_meta += (meta.version != 0) as u64;
             b.push_way(id, meta);
             for (k, v) in way.tags() {
                 let k = b.strings.intern(k.as_bytes());
@@ -284,6 +294,7 @@ fn way_block(
 struct RelOut {
     runs: Vec<(i64, Tile)>,
     count: u64,
+    with_meta: u64,
     members: u64,
     vertices: u64,
     /// (member relation, parent relation).
@@ -361,6 +372,7 @@ fn rel_block(
                 user,
             };
             let b = &mut w.batches[i];
+            out.with_meta += (meta.version != 0) as u64;
             let row = b.push_rel(id, meta);
             for (k, v) in rel.tags() {
                 let k = b.strings.intern(k.as_bytes());
@@ -604,6 +616,7 @@ fn build_partition(
     chunks: &[(u64, u32)],
     spill: &Spill,
     opts: &BuildOpts,
+    meta: bool,
 ) -> Result<PartOut> {
     let mut pb = Batch::new();
     spill.load(chunks, &mut pb)?;
@@ -650,6 +663,7 @@ fn build_partition(
     let encode =
         |enc: &mut Result<Encoder>, &(t, start, len): &(Tile, usize, usize)| -> Result<Encoded> {
             let enc = enc.as_mut().map_err(|e| anyhow::anyhow!("{e}"))?;
+            enc.meta = meta;
             let mut its = items[start..start + len].to_vec();
             let mut out = Vec::new();
             encode_items(&pb, &mut its, enc, &mut out)?;
@@ -683,7 +697,8 @@ fn build_partition(
         frame_raw: [0; NFRAMES],
     };
     for e in encoded {
-        let (t, out, fb, fr) = e?;
+        let (t, mut out, fb, fr) = e?;
+        crate::block::stamp_address(&mut out, t.0)?;
         po.blocks.push((t, out));
         for f in 0..NFRAMES {
             po.frame_bytes[f] += fb[f];
@@ -720,6 +735,10 @@ pub fn build(input: &Path, output: &Path, opts: &BuildOpts) -> Result<BuildRepor
     drop(member_ids);
     ph.mark("scan relation members");
 
+    // Elements that carry metadata, and the extent of the data.
+    let mut with_meta = 0u64;
+    let mut data_bbox = BBox::EMPTY;
+
     // Nodes.
     let mut node_writer = NodeIndexWriter::create(&opts.tmp)?;
     let mut idmaps: [IdMapBuilder; 3] = Default::default();
@@ -729,6 +748,12 @@ pub fn build(input: &Path, output: &Path, opts: &BuildOpts) -> Result<BuildRepor
         |out: NodeOut| {
             node_writer.append(&out.ids, &out.xy)?;
             rep.tagged_nodes += out.tagged;
+            with_meta += out.with_meta;
+            let (a, b) = (out.bbox, &mut data_bbox);
+            if !a.is_empty() {
+                b.add(a.min_lon, a.min_lat);
+                b.add(a.max_lon, a.max_lat);
+            }
             for (id, t) in out.runs {
                 idmaps[NODE].push(id, t)?;
             }
@@ -752,6 +777,7 @@ pub fn build(input: &Path, output: &Path, opts: &BuildOpts) -> Result<BuildRepor
         |block| way_block(block, &mut *workers.get()?, opts, &spill, &nodes, &members),
         |out: WayOut| {
             rep.counts[WAY] += out.count;
+            with_meta += out.with_meta;
             rep.way_refs += out.refs;
             rep.missing_way_nodes += out.missing;
             for (n, w) in out.dangling {
@@ -789,6 +815,7 @@ pub fn build(input: &Path, output: &Path, opts: &BuildOpts) -> Result<BuildRepor
         },
         |out: RelOut| {
             rep.counts[REL] += out.count;
+            with_meta += out.with_meta;
             rep.rel_members += out.members;
             rep.rel_vertices += out.vertices;
             relrel.extend(out.relrel);
@@ -806,6 +833,11 @@ pub fn build(input: &Path, output: &Path, opts: &BuildOpts) -> Result<BuildRepor
     drop(way_geoms);
     drop(nodes);
     ph.mark("relations");
+
+    // A file in which no element carries metadata is marked as such, and
+    // its blocks have no metadata frames. A file in which some do keeps
+    // zeros for the others, as the PBF reader reports them.
+    let has_meta = with_meta > 0;
 
     // Partitions to blocks.
     let (spill_bytes, parts) = spill.take_index()?;
@@ -840,7 +872,7 @@ pub fn build(input: &Path, output: &Path, opts: &BuildOpts) -> Result<BuildRepor
         &parts,
         window,
         |(_, chunks)| chunks.iter().map(|c| c.1 as u64).sum(),
-        |(part, chunks)| build_partition(*part, chunks, &spill, opts),
+        |(part, chunks)| build_partition(*part, chunks, &spill, opts, has_meta),
         |out| {
             let out = out?;
             rep.placed += out.placed;
@@ -919,6 +951,11 @@ pub fn build(input: &Path, output: &Path, opts: &BuildOpts) -> Result<BuildRepor
     store.sb.counts = rep.counts;
     store.sb.repl_seq = idx.repl_seq;
     store.sb.repl_ts = idx.repl_ts;
+    store.sb.repl_url = idx.repl_url.clone();
+    store.sb.bbox = data_bbox;
+    if !has_meta {
+        store.sb.incompat |= crate::store::INCOMPAT_NO_METADATA;
+    }
     store.commit()?;
     rep.file_bytes = store.file_len();
     ph.mark("ID maps and commit");

@@ -18,6 +18,8 @@ pub struct PbfIndex {
     pub first_rel: usize,
     pub repl_seq: i64,
     pub repl_ts: i64,
+    /// Replication base URL from the header, empty if absent.
+    pub repl_url: String,
 }
 
 thread_local! {
@@ -70,11 +72,23 @@ impl PbfIndex {
                 BlobType::Unknown(_) => {}
             }
         }
-        let (mut repl_seq, mut repl_ts) = (0, 0);
+        let (mut repl_seq, mut repl_ts, mut repl_url) = (0, 0, String::new());
         if let Some(off) = header_off {
             if let BlobDecode::OsmHeader(h) = r.blob_from_offset(off)?.decode()? {
+                for f in h.required_features() {
+                    match f.as_str() {
+                        "OsmSchema-V0.6" | "DenseNodes" => {}
+                        "HistoricalInformation" => bail!(
+                            "{} is a history file (several versions per element); \
+                             Mosaic holds one version of each element",
+                            path.display()
+                        ),
+                        _ => bail!("{} requires the PBF feature {f:?}, which is not supported", path.display()),
+                    }
+                }
                 repl_seq = h.osmosis_replication_sequence_number().unwrap_or(0);
                 repl_ts = h.osmosis_replication_timestamp().unwrap_or(0);
+                repl_url = h.osmosis_replication_base_url().unwrap_or("").to_string();
             }
         }
         let mut idx = PbfIndex {
@@ -84,6 +98,7 @@ impl PbfIndex {
             first_rel: 0,
             repl_seq,
             repl_ts,
+            repl_url,
         };
         // Highest element type present in a blob is monotone in a sorted file.
         let top = |i: usize| -> Result<u8> {

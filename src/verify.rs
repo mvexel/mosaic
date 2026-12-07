@@ -94,7 +94,7 @@ pub fn verify(store: &Store) -> Result<VerifyReport> {
             |(dec, b, boxes), (bi, (root, ext))| {
                 let dec = dec.as_mut().map_err(|e| anyhow::anyhow!("{e}"))?;
                 b.clear();
-                let bytes = store.bytes(*ext)?;
+                let bytes = store.block(*root, *ext)?;
                 let d = dec.decode(&bytes, M_ALL, b)?;
                 let mut out = PassA::default();
                 let bi = bi as u32;
@@ -272,10 +272,10 @@ pub fn verify(store: &Store) -> Result<VerifyReport> {
         .par_iter()
         .map_init(
             || (Decoder::new(), Batch::new()),
-            |(dec, b), (_, ext)| {
+            |(dec, b), (addr, ext)| {
                 let dec = dec.as_mut().map_err(|e| anyhow::anyhow!("{e}"))?;
                 b.clear();
-                dec.decode(&store.bytes(*ext)?, M_ALL, b)?;
+                dec.decode(&store.block(*addr, *ext)?, M_ALL, b)?;
                 let mut out = PassB::default();
                 for r in 0..b.w_id.len() as u32 {
                     let id = b.w_id[r as usize];
@@ -329,10 +329,10 @@ pub fn verify(store: &Store) -> Result<VerifyReport> {
         .par_iter()
         .map_init(
             || (Decoder::new(), Batch::new()),
-            |(dec, b), (_, ext)| {
+            |(dec, b), (addr, ext)| {
                 let dec = dec.as_mut().map_err(|e| anyhow::anyhow!("{e}"))?;
                 b.clear();
-                dec.decode(&store.bytes(*ext)?, M_ALL, b)?;
+                dec.decode(&store.block(*addr, *ext)?, M_ALL, b)?;
                 let mut out = PassC::default();
                 for r in 0..b.r_id.len() as u32 {
                     let id = b.r_id[r as usize];

@@ -8,10 +8,10 @@
 //! generation, so a commit is atomic. Extents released by a commit become
 //! reusable only once that commit is durable.
 
-use crate::tile::Tile;
+use crate::envelope::{self, K_DANGLING, K_DIR_CHUNK, K_DIR_ROOT, K_FREE, K_IDMAP_PAGE, K_IDMAP_TABLE, K_RELREL};
+use crate::tile::{BBox, Tile};
 use crate::varint::{put_i, put_u, Rd};
 use anyhow::{bail, Context, Result};
-use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{File, OpenOptions};
 use std::os::unix::fs::FileExt;
@@ -20,26 +20,35 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc;
 use xxhash_rust::xxh3::xxh3_64;
 
-thread_local! {
-    /// A page is small, and setting a compressor up costs more than
-    /// deflating one page with it.
-    static PAGE_ZSTD: RefCell<Option<zstd::bulk::Compressor<'static>>> = const { RefCell::new(None) };
-}
-
-fn deflate_page(raw: &[u8]) -> Option<Vec<u8>> {
-    PAGE_ZSTD.with(|c| {
-        let mut c = c.borrow_mut();
-        if c.is_none() {
-            *c = zstd::bulk::Compressor::new(3).ok();
-        }
-        c.as_mut()?.compress(raw).ok()
-    })
-}
-
-pub const MAGIC: &[u8; 8] = b"MOSAIC03";
+/// First bytes of every Mosaic file. The high first byte and the newline
+/// catch a file that went through a text-mode transfer, as PNG's do.
+pub const MAGIC: &[u8; 8] = b"\x89MOSAIC\n";
+/// The magic of the research prototype, whose files are not readable.
+const PROTOTYPE_MAGIC: &[u8; 6] = b"MOSAIC";
+pub const MAJOR: u16 = 1;
+pub const MINOR: u16 = 0;
 pub const SB_SIZE: u64 = 4096;
 pub const DATA_START: u64 = 2 * SB_SIZE;
 pub const UNIT: u64 = 32;
+
+/// Feature bits, by the rule of ext4: a reader that meets an `incompat` bit
+/// it does not know must not open the file; one that meets an unknown
+/// `ro_compat` bit may read but must not write; unknown `compat` bits are
+/// ignored. Every optional part of the format is one of these bits.
+pub const INCOMPAT_NO_METADATA: u64 = 1;
+/// Readers ignore unknown compat bits, so nothing checks this; it names
+/// the bits this version defines.
+#[allow(dead_code)]
+pub const KNOWN_COMPAT: u64 = 0;
+pub const KNOWN_RO_COMPAT: u64 = 0;
+pub const KNOWN_INCOMPAT: u64 = INCOMPAT_NO_METADATA;
+
+/// Longest replication base URL and creator string a superblock holds.
+pub const MAX_URL: usize = 256;
+pub const MAX_CREATOR: usize = 64;
+
+/// The deepest zoom; `refs_zmax` of a file that indexes every relation.
+pub const REFS_ALL: u8 = 16;
 
 pub const NODE: usize = 0;
 pub const WAY: usize = 1;
@@ -60,82 +69,200 @@ impl Extent {
     }
 }
 
+/// Roots in the superblock, by slot. Slots not listed are zero.
+pub const ROOT_DIR: usize = 0;
+pub const ROOT_IDMAP: usize = 1; // three slots: nodes, ways, relations
+pub const ROOT_FREE: usize = 4;
+pub const ROOT_RELREL: usize = 5;
+pub const ROOT_DANGLING: usize = 6;
+pub const NROOTS: usize = 16;
+
 #[derive(Clone, Default, Debug)]
 pub struct Super {
+    pub compat: u64,
+    pub ro_compat: u64,
+    pub incompat: u64,
     pub generation: u64,
     pub file_end: u64,
     pub repl_seq: i64,
     pub repl_ts: i64,
-    pub dir_root: Extent,
-    pub idmap_root: [Extent; 3],
-    pub free_root: Extent,
-    /// Table of (member relation, parent relation) pairs.
-    pub relrel_root: Extent,
-    /// Table of references to elements that have no coordinates in the file.
-    pub dangling_root: Extent,
+    /// Base URL of the replication diffs the file follows, if known.
+    pub repl_url: String,
+    /// Bounding box of every coordinate in the file, as of the build.
+    pub bbox: BBox,
     pub counts: [u64; 3],
     pub target_weight: u32,
+    /// Relations homed at this zoom or above are listed in the reference
+    /// index; `REFS_ALL` means every relation.
+    pub refs_zmax: u8,
+    /// Extent and tree height of each root slot.
+    pub roots: [(Extent, u8); NROOTS],
+    /// The program that wrote the file, e.g. `mosaic 1.0.0`.
+    pub creator: String,
+}
+
+/// Why a superblock slot was not used.
+#[derive(Debug, PartialEq)]
+enum SbError {
+    /// Not a superblock, or a damaged one: the other slot may be good.
+    Invalid,
+    Prototype,
+    Major(u16),
+    Incompat(u64),
+}
+
+/// Byte layout of a version 1.0 superblock. Fields are only ever appended,
+/// in later minor versions, before the checksum; `header_len` says where
+/// the checksum is.
+mod sb {
+    pub const MAJOR: usize = 8;
+    pub const MINOR: usize = 10;
+    pub const HEADER_LEN: usize = 12;
+    pub const COMPAT: usize = 16;
+    pub const RO_COMPAT: usize = 24;
+    pub const INCOMPAT: usize = 32;
+    pub const GENERATION: usize = 40;
+    pub const FILE_END: usize = 48;
+    pub const REPL_SEQ: usize = 56;
+    pub const REPL_TS: usize = 64;
+    pub const BBOX: usize = 72; // four i32
+    pub const COUNTS: usize = 88; // three u64
+    pub const WEIGHT: usize = 112;
+    pub const REFS_ZMAX: usize = 116; // then three reserved bytes
+    pub const ROOTS: usize = 120; // NROOTS × (offset u64, length u32, height u8)
+    pub const ROOT_SIZE: usize = 13;
+    pub const URL: usize = ROOTS + super::NROOTS * ROOT_SIZE; // u16 length, MAX_URL bytes
+    pub const CREATOR: usize = URL + 2 + super::MAX_URL; // u8 length, MAX_CREATOR bytes
+    pub const END: usize = CREATOR + 1 + super::MAX_CREATOR;
+    /// Header length of version 1.0, rounded up to eight bytes.
+    pub const LEN_1_0: usize = END.div_ceil(8) * 8;
 }
 
 impl Super {
+    pub fn has_metadata(&self) -> bool {
+        self.incompat & INCOMPAT_NO_METADATA == 0
+    }
+
     fn to_bytes(&self) -> Vec<u8> {
-        let mut b = Vec::with_capacity(SB_SIZE as usize);
-        b.extend_from_slice(MAGIC);
-        b.extend_from_slice(&self.generation.to_le_bytes());
-        b.extend_from_slice(&self.file_end.to_le_bytes());
-        b.extend_from_slice(&self.repl_seq.to_le_bytes());
-        b.extend_from_slice(&self.repl_ts.to_le_bytes());
-        for e in [
-            self.dir_root,
-            self.idmap_root[0],
-            self.idmap_root[1],
-            self.idmap_root[2],
-            self.free_root,
-            self.relrel_root,
-            self.dangling_root,
-        ] {
-            b.extend_from_slice(&e.off.to_le_bytes());
-            b.extend_from_slice(&e.len.to_le_bytes());
+        let mut b = vec![0u8; SB_SIZE as usize];
+        let put = |b: &mut Vec<u8>, at: usize, v: &[u8]| b[at..at + v.len()].copy_from_slice(v);
+        put(&mut b, 0, MAGIC);
+        put(&mut b, sb::MAJOR, &MAJOR.to_le_bytes());
+        put(&mut b, sb::MINOR, &MINOR.to_le_bytes());
+        put(&mut b, sb::HEADER_LEN, &(sb::LEN_1_0 as u32).to_le_bytes());
+        put(&mut b, sb::COMPAT, &self.compat.to_le_bytes());
+        put(&mut b, sb::RO_COMPAT, &self.ro_compat.to_le_bytes());
+        put(&mut b, sb::INCOMPAT, &self.incompat.to_le_bytes());
+        put(&mut b, sb::GENERATION, &self.generation.to_le_bytes());
+        put(&mut b, sb::FILE_END, &self.file_end.to_le_bytes());
+        put(&mut b, sb::REPL_SEQ, &self.repl_seq.to_le_bytes());
+        put(&mut b, sb::REPL_TS, &self.repl_ts.to_le_bytes());
+        let bb = self.bbox;
+        for (i, v) in [bb.min_lon, bb.min_lat, bb.max_lon, bb.max_lat].iter().enumerate() {
+            put(&mut b, sb::BBOX + 4 * i, &v.to_le_bytes());
         }
-        for c in self.counts {
-            b.extend_from_slice(&c.to_le_bytes());
+        for (i, c) in self.counts.iter().enumerate() {
+            put(&mut b, sb::COUNTS + 8 * i, &c.to_le_bytes());
         }
-        b.extend_from_slice(&self.target_weight.to_le_bytes());
-        let h = xxh3_64(&b);
-        b.extend_from_slice(&h.to_le_bytes());
-        b.resize(SB_SIZE as usize, 0);
+        put(&mut b, sb::WEIGHT, &self.target_weight.to_le_bytes());
+        b[sb::REFS_ZMAX] = self.refs_zmax;
+        for (i, (e, h)) in self.roots.iter().enumerate() {
+            let at = sb::ROOTS + sb::ROOT_SIZE * i;
+            put(&mut b, at, &e.off.to_le_bytes());
+            put(&mut b, at + 8, &e.len.to_le_bytes());
+            b[at + 12] = *h;
+        }
+        let url = &self.repl_url.as_bytes()[..self.repl_url.len().min(MAX_URL)];
+        put(&mut b, sb::URL, &(url.len() as u16).to_le_bytes());
+        put(&mut b, sb::URL + 2, url);
+        let cr = &self.creator.as_bytes()[..self.creator.len().min(MAX_CREATOR)];
+        b[sb::CREATOR] = cr.len() as u8;
+        put(&mut b, sb::CREATOR + 1, cr);
+        let h = xxh3_64(&b[..sb::LEN_1_0]);
+        put(&mut b, sb::LEN_1_0, &h.to_le_bytes());
         b
     }
 
-    fn from_bytes(b: &[u8]) -> Option<Super> {
-        const BODY: usize = 8 + 8 * 4 + 12 * 7 + 24 + 4;
-        if b.len() < BODY + 8 || &b[..8] != MAGIC {
-            return None;
+    fn from_bytes(b: &[u8]) -> std::result::Result<Super, SbError> {
+        if b.len() < SB_SIZE as usize {
+            return Err(SbError::Invalid);
         }
-        let h = u64::from_le_bytes(b[BODY..BODY + 8].try_into().ok()?);
-        if h != xxh3_64(&b[..BODY]) {
-            return None;
+        if &b[..8] != MAGIC {
+            if &b[..6] == PROTOTYPE_MAGIC {
+                return Err(SbError::Prototype);
+            }
+            return Err(SbError::Invalid);
         }
-        let u64_at = |p: usize| u64::from_le_bytes(b[p..p + 8].try_into().unwrap_or([0; 8]));
+        let u16_at = |p: usize| u16::from_le_bytes([b[p], b[p + 1]]);
         let u32_at = |p: usize| u32::from_le_bytes(b[p..p + 4].try_into().unwrap_or([0; 4]));
-        let ext = |p: usize| Extent {
-            off: u64_at(p),
-            len: u32_at(p + 8),
-        };
-        Some(Super {
-            generation: u64_at(8),
-            file_end: u64_at(16),
-            repl_seq: u64_at(24) as i64,
-            repl_ts: u64_at(32) as i64,
-            dir_root: ext(40),
-            idmap_root: [ext(52), ext(64), ext(76)],
-            free_root: ext(88),
-            relrel_root: ext(100),
-            dangling_root: ext(112),
-            counts: [u64_at(124), u64_at(132), u64_at(140)],
-            target_weight: u32_at(148),
+        let u64_at = |p: usize| u64::from_le_bytes(b[p..p + 8].try_into().unwrap_or([0; 8]));
+        let header_len = u32_at(sb::HEADER_LEN) as usize;
+        if header_len < sb::LEN_1_0 || header_len + 8 > b.len() {
+            return Err(SbError::Invalid);
+        }
+        if u64_at(header_len) != xxh3_64(&b[..header_len]) {
+            return Err(SbError::Invalid);
+        }
+        // Only a superblock with a good checksum says anything about the
+        // version: a torn write must not make a file unreadable.
+        let major = u16_at(sb::MAJOR);
+        if major != MAJOR {
+            return Err(SbError::Major(major));
+        }
+        let incompat = u64_at(sb::INCOMPAT);
+        if incompat & !KNOWN_INCOMPAT != 0 {
+            return Err(SbError::Incompat(incompat & !KNOWN_INCOMPAT));
+        }
+        let i32_at = |p: usize| u32_at(p) as i32;
+        let mut roots = [(Extent::default(), 0u8); NROOTS];
+        for (i, r) in roots.iter_mut().enumerate() {
+            let at = sb::ROOTS + sb::ROOT_SIZE * i;
+            *r = (
+                Extent {
+                    off: u64_at(at),
+                    len: u32_at(at + 8),
+                },
+                b[at + 12],
+            );
+        }
+        let url_len = (u16_at(sb::URL) as usize).min(MAX_URL);
+        let cr_len = (b[sb::CREATOR] as usize).min(MAX_CREATOR);
+        Ok(Super {
+            compat: u64_at(sb::COMPAT),
+            ro_compat: u64_at(sb::RO_COMPAT),
+            incompat,
+            generation: u64_at(sb::GENERATION),
+            file_end: u64_at(sb::FILE_END),
+            repl_seq: u64_at(sb::REPL_SEQ) as i64,
+            repl_ts: u64_at(sb::REPL_TS) as i64,
+            repl_url: String::from_utf8_lossy(&b[sb::URL + 2..sb::URL + 2 + url_len]).into_owned(),
+            bbox: BBox {
+                min_lon: i32_at(sb::BBOX),
+                min_lat: i32_at(sb::BBOX + 4),
+                max_lon: i32_at(sb::BBOX + 8),
+                max_lat: i32_at(sb::BBOX + 12),
+            },
+            counts: [u64_at(sb::COUNTS), u64_at(sb::COUNTS + 8), u64_at(sb::COUNTS + 16)],
+            target_weight: u32_at(sb::WEIGHT),
+            refs_zmax: b[sb::REFS_ZMAX],
+            roots,
+            creator: String::from_utf8_lossy(&b[sb::CREATOR + 1..sb::CREATOR + 1 + cr_len])
+                .into_owned(),
         })
     }
+
+    pub fn root(&self, slot: usize) -> Extent {
+        self.roots[slot].0
+    }
+
+    pub fn set_root(&mut self, slot: usize, e: Extent) -> Extent {
+        std::mem::replace(&mut self.roots[slot].0, e)
+    }
+}
+
+/// The program and version that writes files, for the superblock.
+pub fn creator() -> String {
+    format!("mosaic {}", env!("CARGO_PKG_VERSION"))
 }
 
 // ---- allocator -------------------------------------------------------------
@@ -529,39 +656,12 @@ impl Page {
             }
             ps = s;
         }
-        let mut out = Vec::new();
-        if raw.len() >= 64 {
-            if let Some(c) = deflate_page(&raw) {
-                if c.len() < raw.len() {
-                    out.push(1);
-                    put_u(&mut out, raw.len() as u64);
-                    out.extend_from_slice(&c);
-                    return out;
-                }
-            }
-        }
-        out.push(0);
-        out.extend_from_slice(&raw);
-        out
+        envelope::wrap(K_IDMAP_PAGE, &raw)
     }
 
     pub fn decode(b: &[u8]) -> Result<Page> {
-        let Some((&kind, rest)) = b.split_first() else {
-            bail!("empty ID map page");
-        };
-        let owned;
-        let raw: &[u8] = if kind == 1 {
-            let mut rd = Rd::new(rest);
-            let n = rd.get_u() as usize;
-            if rd.err || n > (PAGE_SIZE as usize) * 16 {
-                bail!("ID map page: bad length");
-            }
-            owned = zstd::bulk::decompress(&rest[rd.pos()..], n).context("ID map page")?;
-            &owned
-        } else {
-            rest
-        };
-        let mut rd = Rd::new(raw);
+        let raw = envelope::unwrap(K_IDMAP_PAGE, b)?;
+        let mut rd = Rd::new(&raw);
         let n = rd.get_u() as usize;
         if n == 0 || n > PAGE_SIZE as usize {
             bail!("ID map page: bad run count");
@@ -686,7 +786,7 @@ impl IdMapBuilder {
 
     pub fn push(&mut self, id: i64, t: Tile) -> Result<()> {
         if id < 0 {
-            bail!("negative element IDs are not supported");
+            bail!("element ID {id}: negative IDs (as in files from editors such as JOSM) are not supported");
         }
         let pn = (id as u64 >> PAGE_BITS) as u32;
         let off = (id as u64 & (PAGE_SIZE as u64 - 1)) as u32;
@@ -784,6 +884,8 @@ impl Store {
             sb: Super {
                 target_weight,
                 file_end: DATA_START,
+                refs_zmax: REFS_ALL,
+                creator: creator(),
                 ..Default::default()
             },
             dir: Directory::default(),
@@ -813,13 +915,40 @@ impl Store {
             if file.read_exact_at(&mut buf, slot * SB_SIZE).is_err() {
                 continue;
             }
-            if let Some(sb) = Super::from_bytes(&buf) {
-                if best.as_ref().is_none_or(|b| sb.generation > b.generation) {
-                    best = Some(sb);
+            // A slot with a good checksum that this reader does not
+            // understand was written by a newer writer: refuse the file
+            // rather than fall back to the other slot's older state.
+            match Super::from_bytes(&buf) {
+                Ok(sb) => {
+                    if best.as_ref().is_none_or(|b| sb.generation > b.generation) {
+                        best = Some(sb);
+                    }
                 }
+                Err(SbError::Invalid) => {}
+                Err(SbError::Prototype) => bail!(
+                    "{} is a file of the Mosaic research prototype, which this version \
+                     cannot read; build it again from the PBF",
+                    path.display()
+                ),
+                Err(SbError::Major(m)) => bail!(
+                    "{} is a Mosaic file of format version {m}; this program reads version {MAJOR}",
+                    path.display()
+                ),
+                Err(SbError::Incompat(bits)) => bail!(
+                    "{} uses format features this program does not know (incompat {bits:#x}); \
+                     a newer version of mosaic is needed",
+                    path.display()
+                ),
             }
         }
-        let sb = best.context("no valid superblock")?;
+        let sb = best.with_context(|| format!("{}: not a Mosaic file, or no valid superblock", path.display()))?;
+        if writable && sb.ro_compat & !KNOWN_RO_COMPAT != 0 {
+            bail!(
+                "{} uses format features this program can read but not write (ro_compat {:#x})",
+                path.display(),
+                sb.ro_compat & !KNOWN_RO_COMPAT
+            );
+        }
         let mmap = if writable {
             None
         } else {
@@ -846,7 +975,7 @@ impl Store {
         s.alloc.end_units = s.sb.file_end / UNIT;
 
         // Directory.
-        let root = s.read_table(s.sb.dir_root)?;
+        let root = s.read_table(s.sb.root(ROOT_DIR), K_DIR_ROOT)?;
         let mut rd = Rd::new(&root);
         let n = rd.get_u();
         for _ in 0..n {
@@ -859,12 +988,12 @@ impl Store {
                 bail!("directory root truncated");
             }
             s.dir.chunk_ext.insert(chunk, e);
-            let b = s.read_table(e)?;
+            let b = s.read_table(e, K_DIR_CHUNK)?;
             s.dir.load_chunk(&b)?;
         }
         // ID map page tables.
         for ty in 0..3 {
-            let b = s.read_table(s.sb.idmap_root[ty])?;
+            let b = s.read_table(s.sb.root(ROOT_IDMAP + ty), K_IDMAP_TABLE)?;
             let mut rd = Rd::new(&b);
             let n = rd.get_u() as usize;
             let mut pages = Vec::with_capacity(n);
@@ -878,9 +1007,9 @@ impl Store {
             }
             s.idmaps[ty].pages = pages;
         }
-        let b = s.read_table(s.sb.free_root)?;
+        let b = s.read_table(s.sb.root(ROOT_FREE), K_FREE)?;
         s.alloc.load(&b)?;
-        let b = s.read_table(s.sb.relrel_root)?;
+        let b = s.read_table(s.sb.root(ROOT_RELREL), K_RELREL)?;
         let mut rd = Rd::new(&b);
         let n = rd.get_u();
         let (mut c, mut p) = (0i64, 0i64);
@@ -896,7 +1025,7 @@ impl Store {
             }
             s.relrel.insert((c, p));
         }
-        let b = s.read_table(s.sb.dangling_root)?;
+        let b = s.read_table(s.sb.root(ROOT_DANGLING), K_DANGLING)?;
         let mut rd = Rd::new(&b);
         let n = rd.get_u();
         let (mut m, mut r) = (0i64, 0i64);
@@ -963,33 +1092,36 @@ impl Store {
         }
     }
 
-    fn read_table(&self, e: Extent) -> Result<Vec<u8>> {
+    /// The bytes of the block at `addr`, checked to be that block: a block
+    /// names its address in its header, so a stale or damaged directory
+    /// entry is an error and not another block's elements.
+    pub fn block(&self, addr: Tile, e: Extent) -> Result<std::borrow::Cow<'_, [u8]>> {
+        let b = self.bytes(e)?;
+        let named = crate::block::block_address(&b)
+            .with_context(|| format!("block {addr:?} at {}", e.off))?;
+        if named != addr.0 {
+            bail!(
+                "block at {} is {:?}, the directory expects {addr:?}",
+                e.off,
+                Tile(named)
+            );
+        }
+        Ok(b)
+    }
+
+    /// A table's payload; an empty table if the extent is null.
+    fn read_table(&self, e: Extent, kind: u8) -> Result<Vec<u8>> {
         if e.is_null() {
             return Ok(vec![0]);
         }
         let b = self.read_ext(e)?;
-        let mut rd = Rd::new(&b);
-        let n = rd.get_u() as usize;
-        let c = rd.get_u() as usize;
-        if rd.err || n > 1 << 30 || rd.pos() + c > b.len() {
-            bail!("table header corrupt");
-        }
-        zstd::bulk::decompress(&b[rd.pos()..rd.pos() + c], n).context("table inflate")
+        let raw = envelope::unwrap(kind, &b)
+            .with_context(|| format!("extent of {} bytes at {}", e.len, e.off))?;
+        Ok(raw.into_owned())
     }
 
-    /// A table as stored: raw length, compressed length, zstd frame. The
-    /// extent that holds it may be longer.
-    fn table_bytes(raw: &[u8]) -> Result<Vec<u8>> {
-        let c = zstd::bulk::compress(raw, 3).context("table deflate")?;
-        let mut b = Vec::with_capacity(c.len() + 10);
-        put_u(&mut b, raw.len() as u64);
-        put_u(&mut b, c.len() as u64);
-        b.extend_from_slice(&c);
-        Ok(b)
-    }
-
-    fn write_table(&mut self, raw: &[u8]) -> Result<Extent> {
-        let b = Self::table_bytes(raw)?;
+    fn write_table(&mut self, kind: u8, raw: &[u8]) -> Result<Extent> {
+        let b = envelope::wrap(kind, raw);
         self.write_new(&b, 2)
     }
 
@@ -1072,7 +1204,7 @@ impl Store {
 
     pub fn idmap_set(&mut self, ty: usize, id: i64, t: Tile) -> Result<()> {
         if id < 0 {
-            bail!("negative element IDs are not supported");
+            bail!("element ID {id}: negative IDs (as in files from editors such as JOSM) are not supported");
         }
         let pn = (id as u64 >> PAGE_BITS) as u32;
         self.load_page(ty, pn)?;
@@ -1159,13 +1291,13 @@ impl Store {
         for m in &self.idmaps {
             v.extend(m.pages.iter().map(|e| (*e, "ID map page")));
         }
-        for e in self.sb.idmap_root {
+        for e in [0, 1, 2].map(|ty| self.sb.root(ROOT_IDMAP + ty)) {
             v.push((e, "ID map table"));
         }
-        v.push((self.sb.dir_root, "directory root"));
-        v.push((self.sb.relrel_root, "relation table"));
-        v.push((self.sb.dangling_root, "dangling reference table"));
-        v.push((self.sb.free_root, "free list"));
+        v.push((self.sb.root(ROOT_DIR), "directory root"));
+        v.push((self.sb.root(ROOT_RELREL), "relation table"));
+        v.push((self.sb.root(ROOT_DANGLING), "dangling reference table"));
+        v.push((self.sb.root(ROOT_FREE), "free list"));
         v.retain(|e| !e.0.is_null());
         v
     }
@@ -1206,8 +1338,8 @@ impl Store {
                 put_u(&mut raw, e.off / UNIT);
                 put_u(&mut raw, e.len as u64);
             }
-            let old = self.sb.idmap_root[ty];
-            self.sb.idmap_root[ty] = self.write_table(&raw)?;
+            let e = self.write_table(K_IDMAP_TABLE, &raw)?;
+            let old = self.sb.set_root(ROOT_IDMAP + ty, e);
             self.release(old);
         }
 
@@ -1224,8 +1356,8 @@ impl Store {
                 pc = c;
                 pp = p;
             }
-            let old = self.sb.relrel_root;
-            self.sb.relrel_root = self.write_table(&raw)?;
+            let e = self.write_table(K_RELREL, &raw)?;
+            let old = self.sb.set_root(ROOT_RELREL, e);
             self.release(old);
             self.relrel_dirty = false;
         }
@@ -1241,20 +1373,20 @@ impl Store {
                 pm = m;
                 pr = r;
             }
-            let old = self.sb.dangling_root;
-            self.sb.dangling_root = self.write_table(&raw)?;
+            let e = self.write_table(K_DANGLING, &raw)?;
+            let old = self.sb.set_root(ROOT_DANGLING, e);
             self.release(old);
             self.dangling_dirty = false;
         }
 
-        let dir_changed = !self.dir.dirty.is_empty() || self.sb.dir_root.is_null();
+        let dir_changed = !self.dir.dirty.is_empty() || self.sb.root(ROOT_DIR).is_null();
         let dirty: Vec<u32> = std::mem::take(&mut self.dir.dirty).into_iter().collect();
         for chunk in dirty {
             let raw = self.dir.encode_chunk(chunk);
             let old = self.dir.chunk_ext.remove(&chunk).unwrap_or_default();
             self.release(old);
             if raw.len() > 1 {
-                let e = self.write_table(&raw)?;
+                let e = self.write_table(K_DIR_CHUNK, &raw)?;
                 self.dir.chunk_ext.insert(chunk, e);
             }
         }
@@ -1266,20 +1398,20 @@ impl Store {
                 put_u(&mut raw, e.off / UNIT);
                 put_u(&mut raw, e.len as u64);
             }
-            let old = self.sb.dir_root;
-            self.sb.dir_root = self.write_table(&raw)?;
+            let e = self.write_table(K_DIR_ROOT, &raw)?;
+            let old = self.sb.set_root(ROOT_DIR, e);
             self.release(old);
         }
 
         // The free list describes the state after this commit, so the space
         // for it is taken before it is serialized. Its extent is recorded at
         // the reserved length: the next commit releases all of it.
-        let old = self.sb.free_root;
+        let old = self.sb.root(ROOT_FREE);
         self.release(old);
-        let bound = (self.alloc.free.len() + self.alloc.pending.len() + 4) * 20 + 64;
+        let bound = envelope::bound((self.alloc.free.len() + self.alloc.pending.len() + 4) * 20 + 10);
         let units = (bound as u64).div_ceil(UNIT);
         let off = self.alloc.alloc(units);
-        let mut b = Self::table_bytes(&self.alloc.serialize())?;
+        let mut b = envelope::wrap(K_FREE, &self.alloc.serialize());
         if b.len() as u64 > units * UNIT {
             bail!("free list larger than its reservation");
         }
@@ -1287,7 +1419,7 @@ impl Store {
         // Padded, so that the whole extent can be read back.
         b.resize((units * UNIT) as usize, 0);
         self.pwrite(&b, off * UNIT)?;
-        self.sb.free_root = Extent {
+        self.sb.roots[ROOT_FREE].0 = Extent {
             off: off * UNIT,
             len: (units * UNIT) as u32,
         };
@@ -1386,6 +1518,100 @@ mod tests {
         assert_eq!(q.get(300), Tile::ABSENT);
         // Everything mapped to one block leaves one run.
         assert_eq!(p.remap_runs(|start, _, _, emit| emit(start, g)).runs(), 1);
+    }
+
+    fn sample_super() -> Super {
+        let mut sb = Super {
+            generation: 7,
+            file_end: 123 * UNIT,
+            repl_seq: 7_404_200,
+            repl_ts: 1_796_000_000,
+            repl_url: "https://planet.openstreetmap.org/replication/minute".into(),
+            bbox: BBox {
+                min_lon: -1_245_000_000,
+                min_lat: 325_000_000,
+                max_lon: -1_141_000_000,
+                max_lat: 420_000_000,
+            },
+            counts: [10, 20, 30],
+            target_weight: 65536,
+            refs_zmax: REFS_ALL,
+            creator: creator(),
+            incompat: INCOMPAT_NO_METADATA,
+            ..Default::default()
+        };
+        sb.roots[ROOT_DIR] = (Extent { off: 8192, len: 100 }, 2);
+        sb.roots[ROOT_FREE] = (Extent { off: 8320, len: 64 }, 0);
+        sb
+    }
+
+    #[test]
+    fn superblock_roundtrip() {
+        let sb = sample_super();
+        let b = sb.to_bytes();
+        assert_eq!(b.len(), SB_SIZE as usize);
+        let r = Super::from_bytes(&b).unwrap();
+        assert_eq!(format!("{sb:?}"), format!("{r:?}"));
+        // Fields are appended only before the checksum, inside one slot.
+        assert!(sb::LEN_1_0 + 8 <= SB_SIZE as usize);
+        assert_eq!(KNOWN_COMPAT & KNOWN_RO_COMPAT & KNOWN_INCOMPAT, 0);
+    }
+
+    #[test]
+    fn superblock_refusals() {
+        let good = sample_super().to_bytes();
+        // Any damaged byte inside the header makes the slot invalid, so a
+        // torn write falls back to the other slot.
+        for i in (0..sb::LEN_1_0 + 8).step_by(7) {
+            let mut b = good.clone();
+            b[i] ^= 0x20;
+            assert!(Super::from_bytes(&b).is_err(), "byte {i}");
+        }
+        let mut proto = vec![0u8; SB_SIZE as usize];
+        proto[..8].copy_from_slice(b"MOSAIC03");
+        assert_eq!(Super::from_bytes(&proto).unwrap_err(), SbError::Prototype);
+
+        // A newer major version or an unknown incompat bit refuses the
+        // file, but only with a good checksum.
+        let reseal = |mut b: Vec<u8>| {
+            let h = xxh3_64(&b[..sb::LEN_1_0]);
+            b[sb::LEN_1_0..sb::LEN_1_0 + 8].copy_from_slice(&h.to_le_bytes());
+            b
+        };
+        let mut b = good.clone();
+        b[sb::MAJOR..sb::MAJOR + 2].copy_from_slice(&2u16.to_le_bytes());
+        assert_eq!(Super::from_bytes(&reseal(b)).unwrap_err(), SbError::Major(2));
+        let mut b = good.clone();
+        b[sb::INCOMPAT..sb::INCOMPAT + 8].copy_from_slice(&(1u64 << 40).to_le_bytes());
+        assert_eq!(
+            Super::from_bytes(&reseal(b)).unwrap_err(),
+            SbError::Incompat(1 << 40)
+        );
+        // A later minor version with a longer header still reads.
+        let mut b = good.clone();
+        let longer = sb::LEN_1_0 + 16;
+        b[sb::MINOR..sb::MINOR + 2].copy_from_slice(&1u16.to_le_bytes());
+        b[sb::HEADER_LEN..sb::HEADER_LEN + 4].copy_from_slice(&(longer as u32).to_le_bytes());
+        b[sb::LEN_1_0..longer].fill(0xab);
+        let h = xxh3_64(&b[..longer]);
+        b[longer..longer + 8].copy_from_slice(&h.to_le_bytes());
+        assert_eq!(Super::from_bytes(&b).unwrap().generation, 7);
+    }
+
+    #[test]
+    fn open_refuses_unwritable_features() {
+        let dir = std::env::temp_dir().join(format!("mosaic-rocompat-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("t.mosaic");
+        {
+            let mut s = Store::create(&path, 65536).unwrap();
+            s.sb.ro_compat = 1 << 9;
+            s.commit().unwrap();
+        }
+        assert!(Store::open(&path, false).is_ok());
+        let err = Store::open(&path, true).err().unwrap().to_string();
+        assert!(err.contains("read but not write"), "{err}");
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

@@ -235,6 +235,12 @@ pub struct BBox {
     pub max_lat: i32,
 }
 
+impl Default for BBox {
+    fn default() -> Self {
+        BBox::EMPTY
+    }
+}
+
 impl BBox {
     pub const EMPTY: BBox = BBox {
         min_lon: i32::MAX,

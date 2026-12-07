@@ -115,10 +115,10 @@ pub fn scan(store: &Store, mask: u32) -> Result<Totals> {
         .par_iter()
         .map_init(
             || (Decoder::new(), Batch::new()),
-            |(dec, batch), (_, ext)| -> Result<Totals> {
+            |(dec, batch), (addr, ext)| -> Result<Totals> {
                 let dec = dec.as_mut().map_err(|e| anyhow::anyhow!("{e}"))?;
                 batch.clear();
-                dec.decode(store.slice(*ext)?, mask, batch)?;
+                dec.decode(&store.block(*addr, *ext)?, mask, batch)?;
                 Ok(totals_of(batch))
             },
         )
@@ -155,10 +155,10 @@ pub fn rings(store: &Store) -> Result<RingTotals> {
         .par_iter()
         .map_init(
             || (Decoder::new(), Batch::new()),
-            |(dec, batch), (_, ext)| -> Result<RingTotals> {
+            |(dec, batch), (addr, ext)| -> Result<RingTotals> {
                 let dec = dec.as_mut().map_err(|e| anyhow::anyhow!("{e}"))?;
                 batch.clear();
-                dec.decode(store.slice(*ext)?, M_R | M_GEOM, batch)?;
+                dec.decode(&store.block(*addr, *ext)?, M_R | M_GEOM, batch)?;
                 let mut t = RingTotals::default();
                 for row in 0..batch.r_id.len() as u32 {
                     let words = batch.rel_rings(row);
@@ -468,10 +468,10 @@ pub fn digest_mosaic(store: &Store, list: bool) -> Result<(Digest, Vec<(u8, i64,
         .par_iter()
         .map_init(
             || (Decoder::new(), Batch::new(), Canon::new()),
-            |(dec, batch, canon), (_, ext)| {
+            |(dec, batch, canon), (addr, ext)| {
                 let dec = dec.as_mut().map_err(|e| anyhow::anyhow!("{e}"))?;
                 batch.clear();
-                dec.decode(store.slice(*ext)?, M_ALL, batch)?;
+                dec.decode(&store.block(*addr, *ext)?, M_ALL, batch)?;
                 let mut d = Digest::default();
                 let mut v = Vec::new();
                 digest_batch(batch, canon, &mut d, if list { Some(&mut v) } else { None });
