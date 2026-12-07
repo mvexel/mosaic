@@ -227,9 +227,10 @@ its byte offset and byte length.
 | 112 | 4 | block weight bound |
 | 116 | 1 | `refs_zmax`: relations homed at this zoom or above are in the reference index; 16 means all |
 | 117 | 3 | reserved, zero |
-| 120 | 13 × 16 | roots: offset u64, length u32, tree height u8 (slot 0 directory tree, 1–3 ID map tables of nodes, ways and relations, 4 free list, 5 relation table, 6 dangling reference table; the others zero) |
+| 120 | 13 × 16 | roots: offset u64, length u32, tree height u8 (slot 0 directory tree, 1–3 ID map tables of nodes, ways and relations, 4 free-space snapshot, 5 relation table, 6 dangling reference table, 7 newest free-space journal segment; the others zero) |
 | 328 | 2 + 256 | replication base URL: length u16, bytes |
 | 586 | 1 + 64 | program that wrote the file: length u8, bytes |
+| 651 | 4 | committed bytes of the journal segment in root slot 7 (u32) |
 | *h* | 8 | XXH3-64 of bytes 0 to *h* |
 
 The rest of the 4096-byte slot is zero. A later minor version only appends
@@ -262,7 +263,7 @@ envelope = kind:u8  flags:u8  raw_len:varint  stored_len:varint  payload  checks
 `flags` bit 0 says the payload is a zstd frame inflating to `raw_len`
 bytes; otherwise `stored_len` equals `raw_len`. The checksum is XXH3-64 of
 every byte before it. The kind names what the extent holds (1 directory
-tree node, 3 ID map table, 4 ID map page, 5 free list, 6 relation table,
+tree node, 3 ID map table, 4 ID map page, 5 free-space snapshot, 6 relation table,
 7 dangling reference table; 2 is unused), and a reader checks it. An
 extent may be longer than its envelope; the bytes after it are ignored.
 
@@ -323,27 +324,81 @@ A table is the payload of an envelope.
   is not in the file or has no located vertex. Empty when the data has full
   referential integrity, as a planet has. A regional extract has an entry
   for each relation member outside the extract.
-- **Free list.** Free extents as (offset delta, length) in units.
-
 The last two tables exist because the point search of section 1 follows
 coordinates. A reference without coordinates cannot be found that way, so it
 is recorded.
+
+### Free space
+
+Space is counted in units of 32 bytes from the start of the file. An extent
+a commit stops using is *deferred*: it is stamped with that commit's
+generation and becomes free only when no superblock or reader that can still
+be in use refers to it. The state is kept as a snapshot plus a journal.
+
+```
+snapshot = end:varint  retired_below:varint
+           nfree:varint  (offset delta:varint  length:varint){nfree}
+           ngroups:varint  (generation:varint  n:varint  (offset delta  length){n}){ngroups}
+segment  = kind:u8=8  zero:u8{3}  prev_used:u32  prev_offset:u64  prev_length:u32  zero:u32
+           checksum:u64  record*
+record   = length:u32  payload  checksum:u64
+payload  = generation:varint  retired_below:varint
+           nalloc:varint  (offset delta  length){nalloc}
+           nfree:varint   (offset delta  length){nfree}
+```
+
+All offsets and lengths are in units, and offsets ascend within a list,
+each coded as the difference from the one before. The snapshot is the
+payload of an envelope (kind 5); `end` is the end of the file it describes.
+The snapshot's free extents are free; its groups are the deferred extents by
+generation; deferred extents of generations below `retired_below` have
+already been made free.
+
+Journal segments are not envelopes. A segment's checksum is XXH3-64 of its
+first 24 bytes; it names the segment before it (offset and length in bytes,
+and how many of its bytes are committed; zero for the first segment after
+the snapshot). A record's checksum is XXH3-64 of its length field and
+payload. The superblock names the newest segment (root slot 7) and the bytes
+of it that are committed; a reader follows the segments back to the first,
+then applies their records in order to the snapshot. For each record:
+
+1. the deferred extents of generations below `retired_below` become free;
+2. each allocation is taken out of the free space, or extends the end of
+   the file (space between the old end and the allocation becomes free); an
+   allocation of space that is neither free nor past the end makes the file
+   invalid;
+3. each released extent is deferred with the record's `generation`.
+
+The end of the file after the last record must equal the superblock's file
+end. A record lists, among its allocations, the segment it opened, if any.
+
+A commit appends one record after the committed bytes of the newest
+segment, or opens a new segment when the record does not fit. When the
+journal would grow past twice the snapshot (the prototype also waits until
+it holds 1 MiB), the commit instead writes a new snapshot that describes the
+state after the commit, and releases the old snapshot and all segments. A
+writer that finds deferred extents may make free those of generations no
+reader uses; with no readers, everything released before the current
+generation.
 
 ## 5. Commits
 
 Nothing in use is overwritten. A commit:
 
 1. writes each changed block, ID map page and table to free space or to the
-   end of the file;
+   end of the file, the tree nodes it rewrites side by side in one region,
+   and then its free-space record or a new snapshot;
 2. syncs the file;
 3. writes the superblock, with the next generation, to the slot the current
    superblock does not occupy;
 4. syncs again.
 
-Extents released by a commit join the free list only after step 4, so a
-crash at any point leaves the previous superblock and everything it refers
-to intact. The free list written in step 1 already describes the state after
-the commit. Free extents are coalesced and allocated best-fit.
+Extents released by a commit are deferred and become free only after
+step 4, so a crash at any point leaves the previous superblock and
+everything it refers to intact; the journal record is written past the
+committed bytes, which the previous superblock does not cover. The record
+or snapshot written in step 1 already describes the state after the commit.
+Free extents are coalesced and allocated best-fit.
 
 A reader that opened the file before a commit keeps a consistent view for as
 long as the extents of its generation are not reused. The prototype has one
@@ -400,8 +455,8 @@ apply-changes`.
   tiles above a change. On a planet that is the member lists of all large
   relations, for every commit. A way-to-relation index for those tiles
   would replace the scan.
-- The free list, the page table of each ID map and the two reference tables
-  are rewritten whole when they change. Their size, not the size of the
+- The page table of each ID map and the two reference tables are rewritten
+  whole when they change. Their size, not the size of the
   diff, sets a floor on the bytes written per commit.
 - Element IDs must be non-negative: files with negative IDs (from editors)
   are refused at build. Node coordinates must be within ±180° and ±90°.

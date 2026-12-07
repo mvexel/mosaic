@@ -10,10 +10,11 @@
 
 use crate::envelope::{self, K_DANGLING, K_DIR_NODE, K_FREE, K_IDMAP_PAGE, K_IDMAP_TABLE, K_RELREL};
 use crate::tile::{BBox, Tile};
+use crate::space::{self, Allocator};
 use crate::tree::{NodeWriter, Tree};
 use crate::varint::{put_i, put_u, Rd};
 use anyhow::{bail, Context, Result};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap};
 use std::fs::{File, OpenOptions};
 use std::os::unix::fs::FileExt;
 use std::path::Path;
@@ -76,6 +77,9 @@ pub const ROOT_IDMAP: usize = 1; // three slots: nodes, ways, relations
 pub const ROOT_FREE: usize = 4;
 pub const ROOT_RELREL: usize = 5;
 pub const ROOT_DANGLING: usize = 6;
+/// The newest segment of the free-space journal; `Super::journal_used` says
+/// how many of its bytes are committed. `ROOT_FREE` holds the snapshot.
+pub const ROOT_JOURNAL: usize = 7;
 pub const NROOTS: usize = 16;
 
 #[derive(Clone, Default, Debug)]
@@ -100,6 +104,8 @@ pub struct Super {
     pub roots: [(Extent, u8); NROOTS],
     /// The program that wrote the file, e.g. `mosaic 1.0.0`.
     pub creator: String,
+    /// Committed bytes of the journal segment in `ROOT_JOURNAL`.
+    pub journal_used: u32,
 }
 
 /// Why a superblock slot was not used.
@@ -134,7 +140,8 @@ mod sb {
     pub const ROOT_SIZE: usize = 13;
     pub const URL: usize = ROOTS + super::NROOTS * ROOT_SIZE; // u16 length, MAX_URL bytes
     pub const CREATOR: usize = URL + 2 + super::MAX_URL; // u8 length, MAX_CREATOR bytes
-    pub const END: usize = CREATOR + 1 + super::MAX_CREATOR;
+    pub const JOURNAL_USED: usize = CREATOR + 1 + super::MAX_CREATOR; // u32
+    pub const END: usize = JOURNAL_USED + 4;
     /// Header length of version 1.0, rounded up to eight bytes.
     pub const LEN_1_0: usize = END.div_ceil(8) * 8;
 }
@@ -179,6 +186,7 @@ impl Super {
         let cr = &self.creator.as_bytes()[..self.creator.len().min(MAX_CREATOR)];
         b[sb::CREATOR] = cr.len() as u8;
         put(&mut b, sb::CREATOR + 1, cr);
+        put(&mut b, sb::JOURNAL_USED, &self.journal_used.to_le_bytes());
         let h = xxh3_64(&b[..sb::LEN_1_0]);
         put(&mut b, sb::LEN_1_0, &h.to_le_bytes());
         b
@@ -249,6 +257,7 @@ impl Super {
             roots,
             creator: String::from_utf8_lossy(&b[sb::CREATOR + 1..sb::CREATOR + 1 + cr_len])
                 .into_owned(),
+            journal_used: u32_at(sb::JOURNAL_USED),
         })
     }
 
@@ -341,25 +350,73 @@ fn pwrite(src: &Source, writes: &AtomicU64, crash_at: u64, bytes: &[u8], off: u6
         .with_context(|| format!("write {} bytes at {off}", bytes.len()))
 }
 
-/// Writes the nodes of a tree to newly allocated space, for a commit.
+/// Size of the region a commit writes tree nodes into.
+const REGION_UNITS: u64 = (256 << 10) / UNIT;
+
+/// Writes the nodes of a commit's trees side by side into one region,
+/// with one write; a commit that needs more than a region takes another.
 struct TreeWriter<'a> {
     src: &'a Source,
     alloc: &'a mut Allocator,
     writes: &'a AtomicU64,
     crash_at: u64,
     written: &'a mut u64,
+    buf: Vec<u8>,
+    /// Offset and length of the region, in units; no region if empty.
+    region: (u64, u64),
+}
+
+impl<'a> TreeWriter<'a> {
+    fn new(
+        src: &'a Source,
+        alloc: &'a mut Allocator,
+        writes: &'a AtomicU64,
+        crash_at: u64,
+        written: &'a mut u64,
+    ) -> Self {
+        TreeWriter {
+            src,
+            alloc,
+            writes,
+            crash_at,
+            written,
+            buf: Vec::new(),
+            region: (0, 0),
+        }
+    }
+
+    /// Write the region and give back what it did not use.
+    fn finish(&mut self) -> Result<()> {
+        let (off, units) = self.region;
+        if units == 0 {
+            return Ok(());
+        }
+        if !self.buf.is_empty() {
+            pwrite(self.src, self.writes, self.crash_at, &self.buf, off * UNIT)?;
+        }
+        self.alloc.close_region(off, units, self.buf.len() as u64 / UNIT);
+        self.buf.clear();
+        self.region = (0, 0);
+        Ok(())
+    }
 }
 
 impl NodeWriter for TreeWriter<'_> {
     fn write(&mut self, bytes: &[u8]) -> Result<Extent> {
-        let e = Extent {
-            off: 0,
-            len: bytes.len() as u32,
-        };
-        let off = self.alloc.alloc(e.units()) * UNIT;
-        pwrite(self.src, self.writes, self.crash_at, bytes, off)?;
+        let units = (bytes.len() as u64).div_ceil(UNIT);
+        if self.buf.len() as u64 / UNIT + units > self.region.1 {
+            self.finish()?;
+            let n = units.max(REGION_UNITS);
+            self.region = (self.alloc.open_region(n), n);
+        }
+        let off = self.region.0 * UNIT + self.buf.len() as u64;
+        self.buf.extend_from_slice(bytes);
+        self.buf.resize(self.buf.len().div_ceil(UNIT as usize) * UNIT as usize, 0);
         *self.written += bytes.len() as u64;
-        Ok(Extent { off, len: e.len })
+        Ok(Extent {
+            off,
+            len: bytes.len() as u32,
+        })
     }
 
     fn release(&mut self, e: Extent) {
@@ -372,107 +429,6 @@ impl NodeWriter for TreeWriter<'_> {
 /// The program and version that writes files, for the superblock.
 pub fn creator() -> String {
     format!("mosaic {}", env!("CARGO_PKG_VERSION"))
-}
-
-// ---- allocator -------------------------------------------------------------
-
-#[derive(Default)]
-pub struct Allocator {
-    free: BTreeMap<u64, u64>,
-    by_len: BTreeSet<(u64, u64)>,
-    pending: Vec<(u64, u64)>,
-    pub end_units: u64,
-}
-
-impl Allocator {
-    fn insert_free(&mut self, mut off: u64, mut len: u64) {
-        if let Some((&po, &pl)) = self.free.range(..off).next_back() {
-            if po + pl == off {
-                self.free.remove(&po);
-                self.by_len.remove(&(pl, po));
-                off = po;
-                len += pl;
-            }
-        }
-        if let Some(&nl) = self.free.get(&(off + len)) {
-            self.free.remove(&(off + len));
-            self.by_len.remove(&(nl, off + len));
-            len += nl;
-        }
-        self.free.insert(off, len);
-        self.by_len.insert((len, off));
-    }
-
-    /// Best fit from the free list, else the end of the file.
-    pub fn alloc(&mut self, units: u64) -> u64 {
-        if let Some(&(len, off)) = self.by_len.range((units, 0)..).next() {
-            self.by_len.remove(&(len, off));
-            self.free.remove(&off);
-            if len > units {
-                self.free.insert(off + units, len - units);
-                self.by_len.insert((len - units, off + units));
-            }
-            return off;
-        }
-        let off = self.end_units;
-        self.end_units += units;
-        off
-    }
-
-    pub fn release(&mut self, off: u64, units: u64) {
-        if units > 0 {
-            self.pending.push((off, units));
-        }
-    }
-
-    fn apply_pending(&mut self) {
-        for (off, len) in std::mem::take(&mut self.pending) {
-            self.insert_free(off, len);
-        }
-    }
-
-    pub fn free_units(&self) -> u64 {
-        self.free.values().sum::<u64>() + self.pending.iter().map(|p| p.1).sum::<u64>()
-    }
-
-    pub fn free_extents(&self) -> usize {
-        self.free.len()
-    }
-
-    /// Free extents as (offset, length) in units, in file order.
-    pub fn free_list(&self) -> Vec<(u64, u64)> {
-        self.free.iter().map(|(&o, &l)| (o, l)).collect()
-    }
-
-    fn serialize(&self) -> Vec<u8> {
-        let mut all: Vec<(u64, u64)> = self.free.iter().map(|(&o, &l)| (o, l)).collect();
-        all.extend_from_slice(&self.pending);
-        all.sort_unstable();
-        let mut b = Vec::new();
-        put_u(&mut b, all.len() as u64);
-        let mut p = 0u64;
-        for (o, l) in all {
-            put_u(&mut b, o - p);
-            put_u(&mut b, l);
-            p = o;
-        }
-        b
-    }
-
-    fn load(&mut self, b: &[u8]) -> Result<()> {
-        let mut rd = Rd::new(b);
-        let n = rd.get_u();
-        let mut p = 0u64;
-        for _ in 0..n {
-            p += rd.get_u();
-            let l = rd.get_u();
-            if rd.err {
-                bail!("free list truncated");
-            }
-            self.insert_free(p, l);
-        }
-        Ok(())
-    }
 }
 
 // ---- directory -------------------------------------------------------------
@@ -948,6 +904,17 @@ pub struct Store {
     /// integrity.
     pub dangling: BTreeSet<(u8, i64, u8, i64)>,
     dangling_dirty: bool,
+    /// Segments of the free-space journal, oldest first, with their
+    /// committed bytes.
+    journal: Vec<(Extent, u32)>,
+    /// Bytes of the journal's records, which decide when to condense it.
+    journal_bytes: u64,
+    /// Bytes of the free-space snapshot.
+    snapshot_len: u64,
+    /// Size of a new journal segment (`MOSAIC_JOURNAL_SEGMENT`, for tests).
+    pub segment_size: u64,
+    /// Smallest journal that is condensed (`MOSAIC_JOURNAL_MIN`, for tests).
+    pub journal_min: u64,
     pub sync: bool,
     /// Bytes written since open, by kind: blocks, ID map pages, tables.
     pub written: [u64; 3],
@@ -958,11 +925,15 @@ pub struct Store {
     crash_at: u64,
 }
 
-fn crash_at_from_env() -> u64 {
-    std::env::var("MOSAIC_CRASH_AT_WRITE")
+fn env_u64(name: &str, default: u64) -> u64 {
+    std::env::var(name)
         .ok()
         .and_then(|v| v.parse().ok())
-        .unwrap_or(0)
+        .unwrap_or(default)
+}
+
+fn crash_at_from_env() -> u64 {
+    env_u64("MOSAIC_CRASH_AT_WRITE", 0)
 }
 
 impl Store {
@@ -974,10 +945,7 @@ impl Store {
             .truncate(true)
             .open(path)
             .with_context(|| format!("create {}", path.display()))?;
-        let alloc = Allocator {
-            end_units: DATA_START / UNIT,
-            ..Default::default()
-        };
+        let alloc = Allocator::new(DATA_START / UNIT, 1);
         let src = Arc::new(Source::new(file, false)?);
         Ok(Store {
             dir: Directory::new(Tree::empty(K_DIR_NODE, src.clone())),
@@ -995,6 +963,11 @@ impl Store {
             relrel_dirty: false,
             dangling: BTreeSet::new(),
             dangling_dirty: false,
+            journal: Vec::new(),
+            journal_bytes: 0,
+            snapshot_len: 0,
+            segment_size: env_u64("MOSAIC_JOURNAL_SEGMENT", space::SEGMENT_SIZE),
+            journal_min: env_u64("MOSAIC_JOURNAL_MIN", space::JOURNAL_MIN),
             sync: true,
             written: [0; 3],
             writes: AtomicU64::new(0),
@@ -1063,12 +1036,16 @@ impl Store {
             relrel_dirty: false,
             dangling: BTreeSet::new(),
             dangling_dirty: false,
+            journal: Vec::new(),
+            journal_bytes: 0,
+            snapshot_len: 0,
+            segment_size: env_u64("MOSAIC_JOURNAL_SEGMENT", space::SEGMENT_SIZE),
+            journal_min: env_u64("MOSAIC_JOURNAL_MIN", space::JOURNAL_MIN),
             sync: true,
             written: [0; 3],
             writes: AtomicU64::new(0),
             crash_at: crash_at_from_env(),
         };
-        s.alloc.end_units = s.sb.file_end / UNIT;
 
         // ID map page tables.
         for ty in 0..3 {
@@ -1086,8 +1063,7 @@ impl Store {
             }
             s.idmaps[ty].pages = pages;
         }
-        let b = s.read_table(s.sb.root(ROOT_FREE), K_FREE)?;
-        s.alloc.load(&b)?;
+        s.load_space()?;
         let b = s.read_table(s.sb.root(ROOT_RELREL), K_RELREL)?;
         let mut rd = Rd::new(&b);
         let n = rd.get_u();
@@ -1122,6 +1098,120 @@ impl Store {
 
     fn pwrite(&self, bytes: &[u8], off: u64) -> Result<()> {
         pwrite(&self.src, &self.writes, self.crash_at, bytes, off)
+    }
+
+    /// The free space: the snapshot, then the journal's records.
+    fn load_space(&mut self) -> Result<()> {
+        let snap = self.sb.root(ROOT_FREE);
+        if snap.is_null() {
+            bail!("no free-space snapshot");
+        }
+        let raw = self.read_table(snap, K_FREE).context("free-space snapshot")?;
+        self.snapshot_len = raw.len() as u64;
+        let mut a = Allocator::load_snapshot(&raw)?;
+        let mut segs: Vec<(Extent, u32, Vec<u8>)> = Vec::new();
+        let (mut e, mut used) = (self.sb.root(ROOT_JOURNAL), self.sb.journal_used);
+        while !e.is_null() {
+            if used > e.len || e.off + e.len as u64 > self.sb.file_end || segs.len() as u64 > self.sb.file_end / UNIT {
+                bail!("free-space journal: bad segment pointer");
+            }
+            let b = self.read_ext(Extent { off: e.off, len: used })?;
+            let (po, pl, pu) = space::parse_segment_header(&b)?;
+            segs.push((e, used, b));
+            e = Extent { off: po, len: pl };
+            used = pu;
+        }
+        segs.reverse();
+        self.journal_bytes = 0;
+        for (_, _, b) in &segs {
+            for r in space::records(b)? {
+                a.replay(r)?;
+                self.journal_bytes += r.len() as u64 + 12;
+            }
+        }
+        self.journal = segs.into_iter().map(|(e, u, _)| (e, u)).collect();
+        if a.end_units * UNIT != self.sb.file_end {
+            bail!(
+                "free space ends at {}, the superblock says {}",
+                a.end_units * UNIT,
+                self.sb.file_end
+            );
+        }
+        // No reader keeps an older generation (yet): what the last commit
+        // released is free.
+        a.retire(self.sb.generation + 1);
+        a.committed(self.sb.generation);
+        self.alloc = a;
+        Ok(())
+    }
+
+    /// Write the free space as of this commit: a journal record, or a new
+    /// snapshot when the journal has grown past twice the old one.
+    fn commit_space(&mut self) -> Result<()> {
+        let rec = space::frame(&self.alloc.record());
+        let condense = self.sb.root(ROOT_FREE).is_null()
+            || self.journal_bytes + rec.len() as u64 > (2 * self.snapshot_len).max(self.journal_min);
+        if condense {
+            let old = self.sb.root(ROOT_FREE);
+            self.release(old);
+            for (e, _) in std::mem::take(&mut self.journal) {
+                self.release(e);
+            }
+            self.journal_bytes = 0;
+            // The snapshot describes the state after this commit, its own
+            // extent included, so the space is taken before it is encoded.
+            let units = (envelope::bound(self.alloc.snapshot_bound()) as u64).div_ceil(UNIT);
+            let off = self.alloc.alloc(units);
+            let mut b = envelope::wrap(K_FREE, &self.alloc.snapshot());
+            if b.len() as u64 > units * UNIT {
+                bail!("free-space snapshot larger than its reservation");
+            }
+            self.written[2] += b.len() as u64;
+            self.snapshot_len = b.len() as u64;
+            b.resize((units * UNIT) as usize, 0);
+            self.pwrite(&b, off * UNIT)?;
+            self.sb.roots[ROOT_FREE].0 = Extent {
+                off: off * UNIT,
+                len: (units * UNIT) as u32,
+            };
+            self.sb.roots[ROOT_JOURNAL].0 = Extent::default();
+            self.sb.journal_used = 0;
+            return Ok(());
+        }
+        let n = match self.journal.last() {
+            Some(&(e, used)) if used as u64 + rec.len() as u64 <= e.len as u64 => {
+                self.pwrite(&rec, e.off + used as u64)?;
+                self.journal.last_mut().unwrap().1 += rec.len() as u32;
+                rec.len()
+            }
+            _ => {
+                // A new segment, whose allocation the record lists: it
+                // grows by a few bytes for it.
+                let need = (space::SEGMENT_HEADER + rec.len() + 64) as u64;
+                let units = need.max(self.segment_size).div_ceil(UNIT);
+                let off = self.alloc.alloc(units);
+                let rec = space::frame(&self.alloc.record());
+                if (space::SEGMENT_HEADER + rec.len()) as u64 > units * UNIT {
+                    bail!("journal record larger than its segment");
+                }
+                let (po, pl, pu) = self.journal.last().map_or((0, 0, 0), |&(e, u)| (e.off, e.len, u));
+                let mut b = space::segment_header(po, pl, pu).to_vec();
+                b.extend_from_slice(&rec);
+                self.pwrite(&b, off * UNIT)?;
+                let e = Extent {
+                    off: off * UNIT,
+                    len: (units * UNIT) as u32,
+                };
+                self.journal.push((e, b.len() as u32));
+                rec.len()
+            }
+        };
+        self.journal_bytes += n as u64;
+        self.written[2] += n as u64;
+        let &(e, used) = self.journal.last().unwrap();
+        self.sb.roots[ROOT_JOURNAL].0 = e;
+        self.sb.journal_used = used;
+        Ok(())
     }
 
     pub fn write_calls(&self) -> u64 {
@@ -1195,7 +1285,8 @@ impl Store {
     /// build). Returns their extents in order.
     pub fn append_all(&mut self, parts: &[Vec<u8>]) -> Result<Vec<Extent>> {
         let mut buf = Vec::with_capacity(parts.iter().map(|p| p.len() + UNIT as usize).sum());
-        let base = self.alloc.end_units * UNIT;
+        let units: u64 = parts.iter().map(|p| (p.len() as u64).div_ceil(UNIT)).sum();
+        let base = self.alloc.append(units) * UNIT;
         let mut out = Vec::with_capacity(parts.len());
         for p in parts {
             let off = base + buf.len() as u64;
@@ -1209,7 +1300,6 @@ impl Store {
             self.written[0] += p.len() as u64;
         }
         self.pwrite(&buf, base)?;
-        self.alloc.end_units += buf.len() as u64 / UNIT;
         Ok(out)
     }
 
@@ -1347,7 +1437,8 @@ impl Store {
         }
         v.push((self.sb.root(ROOT_RELREL), "relation table"));
         v.push((self.sb.root(ROOT_DANGLING), "dangling reference table"));
-        v.push((self.sb.root(ROOT_FREE), "free list"));
+        v.push((self.sb.root(ROOT_FREE), "free-space snapshot"));
+        v.extend(self.journal.iter().map(|j| (j.0, "free-space journal")));
         v.retain(|e| !e.0.is_null());
         Ok(v)
     }
@@ -1430,36 +1521,18 @@ impl Store {
         }
 
         let gen = self.sb.generation + 1;
-        let mut w = TreeWriter {
-            src: &self.src,
-            alloc: &mut self.alloc,
-            writes: &self.writes,
-            crash_at: self.crash_at,
-            written: &mut self.written[2],
-        };
+        let mut w = TreeWriter::new(
+            &self.src,
+            &mut self.alloc,
+            &self.writes,
+            self.crash_at,
+            &mut self.written[2],
+        );
         self.dir.tree.commit(gen, &mut w)?;
+        w.finish()?;
         self.sb.roots[ROOT_DIR] = self.dir.root();
 
-        // The free list describes the state after this commit, so the space
-        // for it is taken before it is serialized. Its extent is recorded at
-        // the reserved length: the next commit releases all of it.
-        let old = self.sb.root(ROOT_FREE);
-        self.release(old);
-        let bound = envelope::bound((self.alloc.free.len() + self.alloc.pending.len() + 4) * 20 + 10);
-        let units = (bound as u64).div_ceil(UNIT);
-        let off = self.alloc.alloc(units);
-        let mut b = envelope::wrap(K_FREE, &self.alloc.serialize());
-        if b.len() as u64 > units * UNIT {
-            bail!("free list larger than its reservation");
-        }
-        self.written[2] += b.len() as u64;
-        // Padded, so that the whole extent can be read back.
-        b.resize((units * UNIT) as usize, 0);
-        self.pwrite(&b, off * UNIT)?;
-        self.sb.roots[ROOT_FREE].0 = Extent {
-            off: off * UNIT,
-            len: (units * UNIT) as u32,
-        };
+        self.commit_space()?;
 
         self.sb.file_end = self.alloc.end_units * UNIT;
         self.sb.generation += 1;
@@ -1471,7 +1544,8 @@ impl Store {
         if self.sync {
             self.src.file.sync_data().context("sync superblock")?;
         }
-        self.alloc.apply_pending();
+        self.alloc.committed(self.sb.generation);
+        self.alloc.retire(self.sb.generation + 1);
         Ok(())
     }
 }
@@ -1684,29 +1758,80 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    /// Live extents and free space tile the file, and survive a reopen.
+    fn check_space(s: &Store) {
+        let mut spans: Vec<(u64, u64)> = s
+            .live_extents()
+            .unwrap()
+            .iter()
+            .map(|(e, _)| (e.off / UNIT, e.units()))
+            .chain(s.alloc.free_list())
+            .collect();
+        spans.sort_unstable();
+        let mut at = DATA_START / UNIT;
+        for (o, l) in spans {
+            assert_eq!(o, at, "gap or overlap at unit {at}");
+            at += l;
+        }
+        assert_eq!(at * UNIT, s.sb.file_end);
+    }
+
     #[test]
-    fn allocator_reuse() {
-        let mut a = Allocator {
-            end_units: 10,
-            ..Default::default()
+    fn free_space_journal_across_reopens() {
+        let dir = std::env::temp_dir().join(format!("mosaic-space-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("t.mosaic");
+        let mut rng = 0x2545f4914f6cdd1du64;
+        let mut next = move |n: u64| {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng % n
         };
-        let x = a.alloc(5);
-        let y = a.alloc(7);
-        let z = a.alloc(3);
-        assert_eq!((x, y, z), (10, 15, 22));
-        a.release(y, 7);
-        // Not reusable before the commit.
-        assert_eq!(a.alloc(2), 25);
-        a.apply_pending();
-        assert_eq!(a.alloc(2), 15);
-        assert_eq!(a.alloc(5), 17);
-        a.release(x, 5);
-        a.release(15, 2);
-        a.apply_pending();
-        assert_eq!(a.free_extents(), 1);
-        let mut b = Allocator::default();
-        b.load(&a.serialize()).unwrap();
-        assert_eq!(b.free_units(), 7);
+        let small = |s: &mut Store| {
+            s.segment_size = 512;
+            s.journal_min = 1024;
+        };
+        let mut s = Store::create(&path, 65536).unwrap();
+        small(&mut s);
+        let mut live: Vec<u32> = Vec::new();
+        let mut serial = 0u32;
+        let (mut rollovers, mut condenses) = (0, 0);
+        for g in 0..300 {
+            for _ in 0..next(12) {
+                if live.is_empty() || next(3) > 0 {
+                    let n = 1 + next(300) as usize;
+                    let e = s.write_new(&vec![g as u8; n], 0).unwrap();
+                    let t = Tile::new(16, serial, 7);
+                    serial += 1;
+                    s.dir.set(t, e).unwrap();
+                    live.push(t.x());
+                } else {
+                    let x = live.swap_remove(next(live.len() as u64) as usize);
+                    let e = s.dir.remove(Tile::new(16, x, 7)).unwrap().unwrap();
+                    s.release(e);
+                }
+            }
+            let (snap, head) = (s.sb.root(ROOT_FREE), s.sb.root(ROOT_JOURNAL));
+            s.commit().unwrap();
+            rollovers += (s.sb.root(ROOT_JOURNAL) != head && !s.sb.root(ROOT_JOURNAL).is_null()) as u32;
+            condenses += (s.sb.root(ROOT_FREE) != snap) as u32;
+            check_space(&s);
+            if next(5) == 0 {
+                let before = (s.alloc.free_list(), s.alloc.end_units, s.journal.clone());
+                drop(s);
+                s = Store::open(&path, true).unwrap();
+                small(&mut s);
+                assert_eq!((s.alloc.free_list(), s.alloc.end_units, s.journal.clone()), before, "commit {g}");
+                check_space(&s);
+                for &x in &live {
+                    let e = s.dir.get(Tile::new(16, x, 7)).unwrap().unwrap();
+                    assert!(s.read_ext(e).unwrap().iter().all(|&b| b == s.read_ext(e).unwrap()[0]));
+                }
+            }
+        }
+        assert!(rollovers > 10 && condenses > 3, "rollovers {rollovers}, condenses {condenses}");
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

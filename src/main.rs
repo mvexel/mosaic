@@ -21,6 +21,7 @@ mod regional;
 mod rings;
 mod scan;
 mod sim;
+mod space;
 mod spill;
 mod store;
 mod tile;

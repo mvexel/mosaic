@@ -10,10 +10,18 @@
 # old or the new elements, pass the consistency check, and then take the
 # diff. This covers a process crash; power loss also depends on the two
 # fsync calls of a commit, which this does not exercise.
+#
+# PRE_DIFF names a diff applied before the test, so that the commit under
+# test finds a free-space journal in place. MOSAIC_JOURNAL_SEGMENT and
+# MOSAIC_JOURNAL_MIN (bytes) pass through to mosaic, to make that commit
+# start a new journal segment or condense the journal into a snapshot.
 set -euo pipefail
 M=$1; FILE=$2; DIFF=$3; W=$4; MAX=${5:-200}
 mkdir -p "$W"
 dig() { "$M" digest "$1" | sed 's/^generation [0-9]* //'; }
+cp "$FILE" "$W/base.mosaic"
+FILE=$W/base.mosaic
+if [ -n "${PRE_DIFF:-}" ]; then "$M" apply "$FILE" "$PRE_DIFF" > /dev/null; fi
 cp "$FILE" "$W/b.mosaic"
 A=$(dig "$FILE")
 N=$("$M" apply "$W/b.mosaic" "$DIFF" | sed -n 1p | cut -f34)
@@ -39,4 +47,5 @@ for k in $(seq 1 "$step" "$N") "$N"; do
   "$M" verify "$W/c.mosaic" >/dev/null || { echo "write $k: inconsistent after recovery"; exit 1; }
 done
 echo "crashed in $((old + new)) writes: $old left the old state, $new the new state; all consistent, all recovered"
-rm -f "$W/b.mosaic" "$W/c.mosaic"
+"$M" stats "$W/b.mosaic" | grep -E "free-space" || true
+rm -f "$W/b.mosaic" "$W/c.mosaic" "$W/base.mosaic"

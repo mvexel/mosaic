@@ -105,6 +105,10 @@ impl<'a> Rd<'a> {
     pub fn pos(&self) -> usize {
         self.p
     }
+
+    pub fn remaining(&self) -> usize {
+        self.b.len() - self.p
+    }
 }
 
 #[cfg(test)]

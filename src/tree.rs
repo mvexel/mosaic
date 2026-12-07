@@ -237,6 +237,10 @@ pub struct Tree<V: Value> {
     overlay: BTreeMap<u128, Option<V>>,
     len: u64,
     cache: Mutex<HashMap<u64, Arc<Node<V>>>>,
+    /// Nodes written by the commit in progress whose parent is not written
+    /// yet: the writer may not have put them on disk, and the commit reads
+    /// some of them back to merge them.
+    fresh: Mutex<HashMap<u64, Arc<Node<V>>>>,
     pub leaf_target: usize,
     pub inner_target: usize,
 }
@@ -252,6 +256,7 @@ impl<V: Value> Tree<V> {
             overlay: BTreeMap::new(),
             len: 0,
             cache: Mutex::new(HashMap::new()),
+            fresh: Mutex::new(HashMap::new()),
             leaf_target: LEAF_TARGET,
             inner_target: INNER_TARGET,
         }
@@ -320,10 +325,39 @@ impl<V: Value> Tree<V> {
         Ok(node)
     }
 
+    fn lock_fresh(&self) -> Result<std::sync::MutexGuard<'_, HashMap<u64, Arc<Node<V>>>>> {
+        self.fresh.lock().map_err(|_| anyhow::anyhow!("tree cache"))
+    }
+
+    /// Nodes whose parent is now written no longer need to be kept.
+    fn written(&self, items: &[(u128, Child)]) -> Result<()> {
+        let mut f = self.lock_fresh()?;
+        for (_, c) in items {
+            f.remove(&c.ext.off);
+        }
+        Ok(())
+    }
+
     /// The node a pointer names, checked to be the one that was written
     /// there: same generation, same level.
     fn node(&self, c: &Child, level: u8) -> Result<Arc<Node<V>>> {
-        let n = self.load(c.ext)?;
+        if c.gen != 0 {
+            if let Some(n) = self.lock_fresh()?.get(&c.ext.off) {
+                if n.gen == c.gen {
+                    return Ok(n.clone());
+                }
+            }
+        }
+        let mut n = self.load(c.ext)?;
+        if n.gen != c.gen || n.level != level {
+            // The cache may hold what was there before the space was reused
+            // by this process: read it again.
+            self.cache
+                .lock()
+                .map_err(|_| anyhow::anyhow!("tree cache"))?
+                .remove(&c.ext.off);
+            n = self.load(c.ext)?;
+        }
         if n.gen != c.gen || n.level != level {
             bail!(
                 "{}: node at {} is of generation {} level {}, its parent expects {} level {level}; \
@@ -528,14 +562,14 @@ impl<V: Value> Tree<V> {
                 kids: if level == 0 { Vec::new() } else { kids[start..end].to_vec() },
             };
             let ext = w.write(&envelope::wrap(self.kind, &node.encode()))?;
-            out.push((
-                keys[start],
-                Child {
-                    ext,
-                    gen,
-                    count: node.count(),
-                },
-            ));
+            let count = node.count();
+            // Whatever was cached at this offset is stale.
+            self.cache
+                .lock()
+                .map_err(|_| anyhow::anyhow!("tree cache"))?
+                .remove(&ext.off);
+            self.lock_fresh()?.insert(ext.off, Arc::new(node));
+            out.push((keys[start], Child { ext, gen, count }));
             start = end;
         }
         Ok(out)
@@ -612,6 +646,7 @@ impl<V: Value> Tree<V> {
         }
         self.rebalance(level - 1, gen, &mut items, w, released)?;
         released.push(c.ext);
+        self.written(&items)?;
         let (keys, kids): (Vec<u128>, Vec<Child>) = items.into_iter().unzip();
         self.write_nodes(level, gen, &keys, &[], &kids, w)
     }
@@ -644,6 +679,7 @@ impl<V: Value> Tree<V> {
                 kids.extend_from_slice(&n.kids);
                 released.push(c.ext);
             }
+            self.written(&items[a..=b])?;
             let merged = self.write_nodes(level, gen, &keys, &vals, &kids, w)?;
             let n = merged.len();
             items.splice(a..=b, merged);
@@ -673,6 +709,7 @@ impl<V: Value> Tree<V> {
             }
         };
         while items.len() > 1 {
+            self.written(&items)?;
             let (keys, kids): (Vec<u128>, Vec<Child>) = items.into_iter().unzip();
             level += 1;
             items = self.write_nodes(level, gen, &keys, &[], &kids, w)?;
@@ -691,6 +728,7 @@ impl<V: Value> Tree<V> {
         self.root = root;
         self.height = if root.is_some() { level + 1 } else { 0 };
         self.len = root.map_or(0, |r| r.count);
+        self.lock_fresh()?.clear();
         let mut cache = self.cache.lock().map_err(|_| anyhow::anyhow!("tree cache"))?;
         for e in released {
             cache.remove(&e.off);
@@ -704,18 +742,29 @@ impl<V: Value> Tree<V> {
 mod tests {
     use super::*;
 
-    /// Nodes in memory, written to a scratch file so that `Source` can read
-    /// them back.
+    /// Nodes written to a scratch file so that `Source` can read them
+    /// back, but only once the commit is over (`flush`), as a writer that
+    /// gathers a commit's nodes into one write does: a commit must not read
+    /// back from the file what it wrote itself.
     struct Mem {
         src: Arc<Source>,
         end: u64,
         live: HashMap<u64, u32>,
+        held: Vec<(u64, Vec<u8>)>,
+    }
+
+    impl Mem {
+        fn flush(&mut self) {
+            for (off, b) in self.held.drain(..) {
+                self.src.write_at(&b, off).unwrap();
+            }
+        }
     }
 
     impl NodeWriter for Mem {
         fn write(&mut self, bytes: &[u8]) -> Result<Extent> {
             let off = self.end;
-            self.src.write_at(bytes, off)?;
+            self.held.push((off, bytes.to_vec()));
             self.end += (bytes.len() as u64).div_ceil(UNIT) * UNIT;
             self.live.insert(off, bytes.len() as u32);
             Ok(Extent {
@@ -761,6 +810,7 @@ mod tests {
             src: src.clone(),
             end: 0,
             live: HashMap::new(),
+            held: Vec::new(),
         };
         let mut t: Tree<Extent> = Tree::empty(envelope::K_DIR_NODE, src.clone());
         t.leaf_target = leaf;
@@ -803,6 +853,7 @@ mod tests {
             if round % 3 != 2 {
                 gen += 1;
                 t.commit(gen, &mut mem).unwrap();
+                mem.flush();
                 check(&t, &model, &mem);
                 // Reopen from the root, as a reader of the file does.
                 let (root, h) = t.root();
@@ -832,6 +883,7 @@ mod tests {
         }
         gen += 1;
         t.commit(gen, &mut mem).unwrap();
+        mem.flush();
         assert_eq!(t.root(), (Extent::default(), 0));
         assert!(mem.live.is_empty(), "{} nodes left", mem.live.len());
         std::fs::remove_dir_all(&dir).ok();
@@ -858,6 +910,7 @@ mod tests {
             src: src.clone(),
             end: 0,
             live: HashMap::new(),
+            held: Vec::new(),
         };
         let mut t: Tree<Extent> = Tree::empty(envelope::K_DIR_NODE, src.clone());
         t.leaf_target = 64;
@@ -866,6 +919,7 @@ mod tests {
             t.insert(k * 10, Extent { off: 0, len: 1 }).unwrap();
         }
         t.commit(1, &mut mem).unwrap();
+        mem.flush();
         let (root, h) = t.root();
         assert!(h >= 2);
         // A reader holds the tree of generation 1; a node under it is

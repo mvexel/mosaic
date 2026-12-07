@@ -58,7 +58,7 @@ pub fn kind_name(kind: u8) -> &'static str {
         K_DIR_NODE => "directory node",
         K_IDMAP_TABLE => "ID map table",
         K_IDMAP_PAGE => "ID map page",
-        K_FREE => "free list",
+        K_FREE => "free-space snapshot",
         K_RELREL => "relation table",
         K_DANGLING => "dangling reference table",
         _ => "unknown",

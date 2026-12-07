@@ -230,6 +230,10 @@ Status:
 - Phase 2: done, `bc2b7ea`. US per-commit metadata other than ID maps
   went from 9.9 MB to 1.9 MB (median of 24 hourly diffs), and commit
   time from 96 ms to 35 ms.
+- Phase 3: done. On the US, unchanged against phase 2: file size, scan
+  and extract times, per-commit bytes (1.85 MiB of metadata) and commit
+  time (31 ms). Crash test: four scenarios (fresh journal, append, segment
+  rollover, condense), every write a crash point, all recovered.
 
 1. Superblock v1, feature bits, extent envelope, block v2 with checksums,
    `NO_METADATA`, limits enforced at build. Determinism fixes and the
