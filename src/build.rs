@@ -1244,6 +1244,36 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    /// Blocks that hold several element types, in groups of their own, as
+    /// some writers make them: each pass reads its type from them.
+    #[test]
+    fn builds_blocks_of_mixed_types() {
+        let dir = scratch("mixed");
+        // Every block has the same string table, so that two blocks put
+        // together are one block of two groups.
+        let n1 = nodes(&[1, 2, 3]);
+        let n2 = nodes(&[4, 5]);
+        let w1 = ways(&[(1, vec![1, 2, 3]), (2, vec![3, 4])]);
+        let w2 = ways(&[(3, vec![4, 5, 99])]);
+        let r1 = relations(&[(1, vec![(1, 1), (1, 3), (0, 5)]), (2, vec![(2, 1)])]);
+        let cases: Vec<(&str, Vec<Vec<u8>>)> = vec![
+            ("one-block", vec![[n1.clone(), n2.clone(), w1.clone(), w2.clone(), r1.clone()].concat()]),
+            ("node-way", vec![n1.clone(), [n2.clone(), w1.clone()].concat(), [w2.clone(), r1.clone()].concat()]),
+            ("node-rel", vec![[n1.clone(), n2.clone()].concat(), [w1.clone(), w2.clone()].concat(), r1.clone()]),
+            ("no-ways", vec![n1.clone(), [n2.clone(), r1.clone()].concat()]),
+        ];
+        for (name, blocks) in cases {
+            let (out, r) = try_build(&dir, name, &blocks);
+            let rep = r.unwrap_or_else(|e| panic!("{name}: {e:#}"));
+            let want = if name == "no-ways" { [5, 0, 2] } else { [5, 3, 2] };
+            assert_eq!(rep.counts, want, "{name}");
+            check_file(&out, &dir.join(format!("{name}.osm.pbf")));
+        }
+        let e = format!("{:#}", try_build(&dir, "mixed-unsorted", &[[w1, n1].concat()]).1.unwrap_err());
+        assert!(e.contains("not sorted"), "{e}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     /// A file whose elements carry some metadata keeps it; only a file
     /// without any is marked `NO_METADATA`. Before, dense nodes lost their
     /// versions when the file lacked other metadata columns, and a file
