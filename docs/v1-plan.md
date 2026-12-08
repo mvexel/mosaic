@@ -251,6 +251,21 @@ Status:
   was consistent before and after, and the reader's slot was gone at the
   end. Reader test: a reader pinned across 100 commits reads the same
   extents; a killed reader stops counting; a second writer is refused.
+- Phase 6: done; format 1.0 is frozen. `docs/format.md` states reader and
+  writer requirements, gives byte tables for every structure and the
+  compatibility policy. Golden files in `tests/data` (an extract, its
+  build, a diff and the file after it): builds on 1, 3 and 8 threads give
+  the same bytes, on macOS and on Linux. Damaged-input tests for blocks,
+  superblocks, tree nodes, envelopes, free-space records and whole files
+  (in the test suite; cargo-fuzz is not installed). `verify` runs over
+  ranges of IDs: on the US it passes before and after the diffs and its
+  heap stays within `--memory` from 2 GiB up (2.2 GiB at 2, 3.4 at 4; the
+  floor is about 1.3 GiB, the member keys), where it ran out of memory
+  before. US against phase 5: blocks, file and bytes per commit unchanged.
+  Evidence on California: export, check and extracts identical; the crash
+  test left every one of 26 writes recoverable; after a week of hourly
+  and minutely diffs (1577 commits) `check` matches osmium and the file is
+  1.1% larger than a fresh build of the same data.
 
 1. Superblock v1, feature bits, extent envelope, block v2 with checksums,
    `NO_METADATA`, limits enforced at build. Determinism fixes and the

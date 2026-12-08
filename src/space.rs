@@ -387,6 +387,58 @@ pub fn records(b: &[u8]) -> Result<Vec<&[u8]>> {
 
 #[cfg(test)]
 mod tests {
+    /// A damaged snapshot, segment or record gives an error, never a panic.
+    #[test]
+    fn damaged_free_space_is_an_error() {
+        use crate::util::fuzz::{mutate, no_panic, Rng};
+        let mut rng = Rng(0x5ace);
+        let mut a = Allocator::new(1000, 1);
+        let mut recs = Vec::new();
+        for g in 1..20u64 {
+            for _ in 0..5 {
+                let o = a.alloc(1 + rng.below(50) as u64);
+                if rng.below(2) == 0 {
+                    a.release(o, 1);
+                }
+            }
+            recs.push(a.record());
+            a.committed(g);
+            a.retire(g.saturating_sub(2));
+        }
+        let snap = a.snapshot();
+        let mut seg = segment_header(320, 4096, 64).to_vec();
+        for r in &recs {
+            seg.extend(frame(r));
+        }
+        for round in 0..20000 {
+            let which = round % 3;
+            let good: &[u8] = match which {
+                0 => &snap,
+                1 => &seg,
+                _ => &recs[rng.below(recs.len())],
+            };
+            let bad = mutate(&mut rng, good, 0);
+            no_panic(&format!("free space round {round}"), || match which {
+                0 => drop(Allocator::load_snapshot(&bad)),
+                1 => {
+                    let _ = parse_segment_header(&bad);
+                    if let Ok(rs) = records(&bad) {
+                        let mut b = Allocator::new(1000, 1);
+                        for r in rs {
+                            if b.replay(r).is_err() {
+                                break;
+                            }
+                        }
+                    }
+                }
+                _ => {
+                    let mut b = Allocator::new(1000, 1);
+                    let _ = b.replay(&bad);
+                }
+            });
+        }
+    }
+
     use super::*;
 
     #[test]

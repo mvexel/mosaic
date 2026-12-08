@@ -449,7 +449,8 @@ fn run_with(seed: u64, rounds: usize, ops: usize, weight: u32, meta: bool) {
                 );
             }
         }
-        let rep = verify::verify(&store).unwrap();
+        // A small budget, so that the comparisons run over many ranges.
+        let rep = verify::verify_with(&store, 1 << 12).unwrap();
         assert_eq!(
             rep.errors, 0,
             "round {round} (seed {seed}): {:#?}",
@@ -505,4 +506,61 @@ fn random_diffs_tiny_diffs() {
 #[test]
 fn random_diffs_without_metadata() {
     run_with(5, 40, 120, 600, false);
+}
+
+/// Verify reports what is wrong: an ID map entry pointing elsewhere, a
+/// reference missing from the tree or one too many, counts that disagree.
+#[test]
+fn verify_finds_damage() {
+    use crate::store::{ref_key, NODE, REL, WAY};
+    use crate::tile::Tile;
+    let dir = std::env::temp_dir().join(format!("mosaic-damage-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("t.mosaic");
+    let mut rng = Rng(99);
+    let mut model = Model { el: BTreeMap::new(), next_id: [100, 100, 100], ghosts: Default::default(), ts: 1_700_000_000, meta: true };
+    let mut store = Store::create(&path, 600).unwrap();
+    store.sync = false;
+    store.commit().unwrap();
+    for _ in 0..6 {
+        model.ts += 100;
+        let changes = diff(&mut rng, &mut model, 150);
+        Applier::new(&mut store).unwrap().apply(&changes).unwrap();
+    }
+    let check = |store: &Store, want: &str| {
+        let rep = verify::verify_with(store, 1 << 12).unwrap();
+        if want.is_empty() {
+            assert_eq!(rep.errors, 0, "{:#?}", rep.messages);
+        } else {
+            assert!(rep.messages.iter().any(|m| m.contains(want)), "expected {want:?}, got {:#?}", rep.messages);
+        }
+    };
+    check(&store, "");
+
+    let node = model.el.range((0, i64::MIN)..=(0, i64::MAX)).map(|e| e.0 .1).nth(3).unwrap();
+    let was = store.idmap_get(NODE, node).unwrap();
+    store.idmap_set(NODE, node, Tile::new(14, 5, 5)).unwrap();
+    store.commit().unwrap();
+    check(&store, &format!("ID map: node {node} is in"));
+    store.idmap_set(NODE, node, was).unwrap();
+    store.commit().unwrap();
+    check(&store, "");
+
+    let stale = ref_key(WAY, 1 << 40, REL, 7).unwrap();
+    store.refs.insert(stale, ()).unwrap();
+    store.commit().unwrap();
+    check(&store, "1 stale");
+    store.refs.remove(stale).unwrap();
+    let real = store.refs.range(0, u128::MAX).unwrap()[0].0;
+    store.refs.remove(real).unwrap();
+    store.commit().unwrap();
+    check(&store, "1 missing");
+    store.refs.insert(real, ()).unwrap();
+    store.commit().unwrap();
+    check(&store, "");
+
+    store.sb.counts[NODE] += 1;
+    store.commit().unwrap();
+    check(&store, "superblock counts");
+    std::fs::remove_dir_all(&dir).ok();
 }

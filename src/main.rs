@@ -16,6 +16,8 @@ mod extract;
 mod lock;
 #[cfg(test)]
 mod lock_tests;
+#[cfg(test)]
+mod golden_tests;
 mod nodeidx;
 mod osc;
 mod pbf;
@@ -136,9 +138,18 @@ enum Cmd {
         #[arg(long)]
         filter_only: bool,
     },
-    /// Check a file against itself: inline geometry, ID maps, tables,
-    /// placement, free space.
-    Verify { file: PathBuf },
+    /// Check a file against itself: inline geometry, ID maps, the reference
+    /// tree, placement, free space. Reads every extent.
+    Verify {
+        file: PathBuf,
+        /// Heap memory to use, in MiB, roughly: the comparisons between
+        /// elements run over as many ranges of IDs as fit. The keys of all
+        /// relation members stay in memory throughout (about 1.3 GiB for
+        /// the United States), so less than that is not kept. The file is
+        /// read through a mapping, whose pages count in RSS as page cache.
+        #[arg(long, default_value_t = verify::DEFAULT_BUDGET >> 20)]
+        memory: u64,
+    },
     /// Print the element digest of a file.
     Digest { file: PathBuf },
     /// Where the bytes of a file are: blocks by zoom, indexes, free space.
@@ -522,11 +533,11 @@ fn main() -> Result<()> {
                 Some((region, out_dir, filter_only)),
             )?;
         }
-        Cmd::Verify { file } => {
+        Cmd::Verify { file, memory } => {
             let cpu0 = util::cpu_seconds();
             let t0 = Instant::now();
             let store = store::Store::open(&file, false)?;
-            let rep = verify::verify(&store)?;
+            let rep = verify::verify_with(&store, memory.max(1) << 20)?;
             store.finish_read()?;
             println!(
                 "elements: {:?}; {} way vertices ({} without a node), {} member vertices, {} members without geometry, {} ring relations",
@@ -539,8 +550,8 @@ fn main() -> Result<()> {
                 store.sb.target_weight
             );
             println!(
-                "references: {}; space: {} extents, {:.1} MiB in use, {:.1} MiB free, {:.1} MiB slack in allocation units",
-                rep.refs, rep.live_extents,
+                "references: {}; compared over {} ranges of node IDs and {} of way IDs; space: {} extents, {:.1} MiB in use, {:.1} MiB free, {:.1} MiB slack in allocation units",
+                rep.refs, rep.node_ranges, rep.way_ranges, rep.live_extents,
                 util::mib(rep.live_bytes), util::mib(rep.free_bytes), util::mib(rep.slack_bytes)
             );
             println!(

@@ -50,10 +50,11 @@ thread_local! {
 fn inflate(payload: &[u8], raw_len: usize) -> std::io::Result<Vec<u8>> {
     UNZSTD.with(|d| {
         let mut d = d.borrow_mut();
-        if d.is_none() {
-            *d = Some(zstd::bulk::Decompressor::new()?);
-        }
-        d.as_mut().unwrap().decompress(payload, raw_len)
+        let d = match &mut *d {
+            Some(d) => d,
+            none => none.insert(zstd::bulk::Decompressor::new()?),
+        };
+        d.decompress(payload, raw_len)
     })
 }
 

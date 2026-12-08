@@ -26,11 +26,36 @@ pub struct Window {
 /// as it is next in line. A slow item at the head of the line does not
 /// stop the pool: the items behind it are worked on and their results
 /// wait, up to `window.waiting`.
-/// Must not be called from a thread of the pool it uses.
+/// Called from a thread of the pool it uses, that thread works on the
+/// pool's tasks while it waits for a result.
 ///
 /// The time the calling thread spends consuming and the time it waits for
 /// results are added up for `Phases`: a phase that consumes for most of
 /// its wall time is limited by that one thread, whatever the pool does.
+/// The next message, or None once every sender is gone. On a thread of
+/// the pool, run the pool's tasks while none is there: the senders may be
+/// tasks that only this thread is left to run.
+pub fn recv<T>(rx: &mpsc::Receiver<T>) -> Option<T> {
+    if rayon::current_thread_index().is_none() {
+        return rx.recv().ok();
+    }
+    loop {
+        match rx.try_recv() {
+            Ok(v) => return Some(v),
+            Err(mpsc::TryRecvError::Disconnected) => return None,
+            Err(mpsc::TryRecvError::Empty) => {
+                if rayon::yield_now() != Some(rayon::Yield::Executed) {
+                    match rx.recv_timeout(std::time::Duration::from_millis(1)) {
+                        Ok(v) => return Some(v),
+                        Err(mpsc::RecvTimeoutError::Timeout) => {}
+                        Err(mpsc::RecvTimeoutError::Disconnected) => return None,
+                    }
+                }
+            }
+        }
+    }
+}
+
 pub fn in_order<I: Sync, T: Send>(
     items: &[I],
     window: Window,
@@ -84,7 +109,7 @@ pub fn in_order<I: Sync, T: Send>(
                 next += 1;
             }
             let t0 = Instant::now();
-            let (i, out) = rx.recv().context("a worker stopped without a result")?;
+            let (i, out) = recv(&rx).context("a worker stopped without a result")?;
             let t1 = Instant::now();
             WAIT_NS.fetch_add((t1 - t0).as_nanos() as u64, Ordering::Relaxed);
             let out = out.context("a worker stopped without a result")?;
@@ -316,5 +341,62 @@ mod tests {
         assert_eq!(n, 3);
         let none: [u64; 0] = [];
         in_order(&none, window, |&w| w, |&w| w, |_| Ok(())).unwrap();
+    }
+}
+
+/// Damaged copies of good input, for tests that a parser returns an error
+/// and does not panic.
+#[cfg(test)]
+pub mod fuzz {
+    pub struct Rng(pub u64);
+    impl Rng {
+        pub fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+        pub fn below(&mut self, n: usize) -> usize {
+            (self.next() % n.max(1) as u64) as usize
+        }
+    }
+
+    /// A copy of `good` with one to three random changes, at or after
+    /// `from` (to leave a header alone, for instance).
+    pub fn mutate(rng: &mut Rng, good: &[u8], from: usize) -> Vec<u8> {
+        let mut b = good.to_vec();
+        for _ in 0..1 + rng.below(3) {
+            let from = from.min(b.len());
+            let at = from + rng.below(b.len() - from + 1);
+            match rng.below(7) {
+                0 if at < b.len() => b[at] ^= 1 << rng.below(8),
+                1 if at < b.len() => b[at] = rng.next() as u8,
+                2 => b.truncate(at),
+                3 => b.extend((0..1 + rng.below(40)).map(|_| rng.next() as u8)),
+                4 if at < b.len() => {
+                    let n = (1 + rng.below(16)).min(b.len() - at);
+                    b[at..at + n].fill(if rng.next() & 1 == 0 { 0 } else { 0xff });
+                }
+                5 if at < b.len() => {
+                    let n = (1 + rng.below(32)).min(b.len() - at);
+                    let piece = b[at..at + n].to_vec();
+                    let to = from + rng.below(b.len() - from + 1);
+                    b.splice(to..to, piece);
+                }
+                _ => {
+                    // A varint as long as it can be.
+                    let n = (1 + rng.below(10)).min(b.len().saturating_sub(at));
+                    b[at..at + n].fill(0x80 | rng.next() as u8);
+                }
+            }
+        }
+        b
+    }
+
+    /// Run `f` and fail the test with `what` if it panics.
+    pub fn no_panic(what: &str, f: impl FnOnce()) {
+        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).is_err() {
+            panic!("{what}: the parser panicked");
+        }
     }
 }

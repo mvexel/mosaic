@@ -150,6 +150,9 @@ pub struct Encoder {
     /// Stored bytes per frame kind, accumulated over every block encoded.
     pub frame_bytes: [u64; NFRAMES],
     pub frame_raw: [u64; NFRAMES],
+    /// Store every frame as it is, for tests that damage frame contents.
+    #[cfg(test)]
+    pub stored_frames: bool,
     /// Write the metadata frames. Off for a file without metadata
     /// (`INCOMPAT_NO_METADATA`): the frames are absent and user names are
     /// not in the string table.
@@ -170,6 +173,8 @@ impl Encoder {
             nu: Vec::new(),
             frame_bytes: [0; NFRAMES],
             frame_raw: [0; NFRAMES],
+            #[cfg(test)]
+            stored_frames: false,
             meta: true,
         })
     }
@@ -181,7 +186,11 @@ impl Encoder {
         let raw_len = self.raw.len();
         let start = self.payload.len();
         let mut stored = true;
-        if raw_len >= 64 {
+        #[cfg(test)]
+        let compress = raw_len >= 64 && !self.stored_frames;
+        #[cfg(not(test))]
+        let compress = raw_len >= 64;
+        if compress {
             let bound = zstd::zstd_safe::compress_bound(raw_len);
             self.payload.resize(start + bound, 0);
             let n = self
@@ -590,6 +599,9 @@ pub struct Decoder {
     lens: Vec<u32>,
     /// Stored bytes of the frames inflated since the last header.
     inflated: u64,
+    /// Accept bad checksums, for tests that damage frame contents.
+    #[cfg(test)]
+    pub skip_sums: bool,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -609,6 +621,8 @@ impl Decoder {
             local: Vec::new(),
             lens: Vec::new(),
             inflated: 0,
+            #[cfg(test)]
+            skip_sums: false,
         })
     }
 
@@ -655,7 +669,11 @@ impl Decoder {
         if rd.err {
             bail!("block header truncated");
         }
-        if u32::from_le_bytes(sum) != sum32(&data[..end]) {
+        #[cfg(test)]
+        let skip = self.skip_sums;
+        #[cfg(not(test))]
+        let skip = false;
+        if !skip && u32::from_le_bytes(sum) != sum32(&data[..end]) {
             bail!("block header checksum mismatch");
         }
         let mut off = rd.pos();
@@ -742,7 +760,11 @@ impl Decoder {
             .checked_add(stored_len)
             .context("block frame out of bounds")?;
         let src = data.get(f.off..end).context("block frame out of bounds")?;
-        if sum32(src) != f.sum {
+        #[cfg(test)]
+        let skip = self.skip_sums;
+        #[cfg(not(test))]
+        let skip = false;
+        if !skip && sum32(src) != f.sum {
             bail!("block frame {} ({}): checksum mismatch", id, FRAME_NAMES[id]);
         }
         if f.comp_len == 0 {
@@ -1243,6 +1265,61 @@ fn decode_meta(buf: &[u8], metas: &mut [Meta], local: &[u32]) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    /// Damaged blocks give errors, never panics. Frames are stored
+    /// uncompressed and checksums are ignored, so that the damage reaches
+    /// the frame decoders.
+    #[test]
+    fn damaged_blocks_are_errors() {
+        use crate::util::fuzz::{mutate, no_panic, Rng};
+        let dir = std::env::temp_dir().join(format!("mosaic-fuzz-block-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("f.mosaic");
+        std::fs::copy(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/fixture.mosaic"), &p).unwrap();
+        let store = crate::store::Store::open(&p, false).unwrap();
+        let mut dec = Decoder::new().unwrap();
+        let mut enc = Encoder::new(3).unwrap();
+        enc.stored_frames = true;
+        let mut good = Vec::new();
+        for (addr, ext) in store.dir.iter().unwrap() {
+            let mut b = Batch::new();
+            dec.decode(&store.block(addr, ext).unwrap(), M_ALL, &mut b).unwrap();
+            let rows = |n: usize| (0..n as u32).collect::<Vec<u32>>();
+            let mut out = Vec::new();
+            enc.encode(&b, &rows(b.n_id.len()), &rows(b.w_id.len()), &rows(b.r_id.len()), &mut out).unwrap();
+            good.push(out);
+        }
+        drop(store);
+        dec.skip_sums = true;
+        let mut rng = Rng(0x5eed);
+        let mut b = Batch::new();
+        let mut boxes = Vec::new();
+        for g in &good {
+            b.clear();
+            dec.decode(g, M_ALL, &mut b).unwrap();
+        }
+        // Decoded, failed in the header, failed in a frame.
+        let mut seen = [0u32; 3];
+        for round in 0..6000 {
+            let g = &good[rng.below(good.len())];
+            // Mostly frame contents; sometimes the header too.
+            let from = if round % 4 == 0 { 0 } else { header_len(g).unwrap_or(0) };
+            let bad = mutate(&mut rng, g, from);
+            let mask = [M_ALL, M_NT | M_NU, M_W | M_REFS | M_GEOM, M_R | M_GEOM, M_W][round % 5];
+            no_panic(&format!("block round {round}"), || {
+                b.clear();
+                match dec.decode(&bad, mask, &mut b) {
+                    Ok(_) => seen[0] += 1,
+                    Err(e) if format!("{e:#}").contains("header") => seen[1] += 1,
+                    Err(_) => seen[2] += 1,
+                }
+                let _ = dec.rel_boxes(&bad, &mut boxes);
+                let _ = block_address(&bad);
+            });
+        }
+        assert!(seen[0] > 500 && seen[1] > 10 && seen[2] > 500, "decoded, header errors, frame errors: {seen:?}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     use super::*;
 
     fn sample() -> Batch {

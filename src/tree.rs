@@ -1121,6 +1121,44 @@ impl<V: Value> BulkLoader<V> {
 
 #[cfg(test)]
 mod tests {
+    /// Damaged nodes of every value type give errors, never panics.
+    #[test]
+    fn damaged_nodes_are_errors() {
+        use crate::util::fuzz::{mutate, no_panic, Rng};
+        let mut rng = Rng(0x7e);
+        let tiles = [Tile::ABSENT, Tile::ROOT, Tile::new(12, 900, 1500).with_part(3), Tile::new(16, 65535, 0)];
+        let mut good: Vec<(u8, Vec<u8>)> = Vec::new();
+        for level in [0u8, 1, 2] {
+            let n = 1 + rng.below(80);
+            let mut keys: Vec<u128> = (0..n).map(|_| rng.next() as u128 * rng.next() as u128).collect();
+            keys.sort_unstable();
+            keys.dedup();
+            let kids: Vec<Child> = keys
+                .iter()
+                .map(|_| Child { ext: Extent { off: rng.next() % (1 << 40) * UNIT, len: 1 + rng.next() as u32 % 9000 }, gen: rng.next() % 1000, count: rng.next() % 100000 })
+                .collect();
+            let kids = if level == 0 { Vec::new() } else { kids };
+            let ext: Node<Extent> = Node { level, gen: 5, keys: keys.clone(), vals: if level == 0 { keys.iter().map(|&k| Extent { off: (k as u64 % 1000) * UNIT, len: 77 }).collect() } else { Vec::new() }, kids: kids.clone() };
+            let til: Node<Tile> = Node { level, gen: 6, keys: keys.clone(), vals: if level == 0 { keys.iter().map(|&k| tiles[k as usize % 4]).collect() } else { Vec::new() }, kids: kids.clone() };
+            let set: Node<()> = Node { level, gen: 7, keys: keys.clone(), vals: if level == 0 { vec![(); keys.len()] } else { Vec::new() }, kids };
+            good.push((0, ext.encode()));
+            good.push((1, til.encode()));
+            good.push((2, set.encode()));
+        }
+        for round in 0..30000 {
+            let (ty, g) = &good[rng.below(good.len())];
+            let bad = mutate(&mut rng, g, 0);
+            no_panic(&format!("tree node round {round}"), || match ty {
+                0 => drop(Node::<Extent>::decode(&bad)),
+                1 => drop(Node::<Tile>::decode(&bad)),
+                _ => drop(Node::<()>::decode(&bad)),
+            });
+            let wrapped = envelope::wrap(envelope::K_IDMAP_NODE, g);
+            let bad = mutate(&mut rng, &wrapped, 0);
+            no_panic(&format!("envelope round {round}"), || drop(envelope::unwrap(envelope::K_IDMAP_NODE, &bad)));
+        }
+    }
+
     use super::*;
 
     /// Nodes written to a scratch file so that `Source` can read them

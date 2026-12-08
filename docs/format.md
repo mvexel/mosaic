@@ -1,10 +1,9 @@
 # Mosaic file format
 
-Version of this document: 1.0 draft. Format version 1 is being frozen in
-phases; until 1.0 is declared, files written by one draft may not be
-readable by the next. Files of the research prototype
-(magic `MOSAIC03`) are not readable by version 1 and must be built again
-from their PBF.
+Version of this document: 1.0. It describes format version 1.0, which is
+frozen: section 9 says what a later version may change. Files of the
+research prototype (magic `MOSAIC03`) are not version 1 and must be built
+again from their PBF.
 
 A Mosaic file holds one OpenStreetMap dataset: every node, way and relation
 with its tags and metadata. It differs from PBF in three ways:
@@ -17,8 +16,25 @@ with its tags and metadata. It differs from PBF in three ways:
 - The file is updated in place. A diff becomes one atomic commit that
   rewrites only the blocks it touches.
 
-All integers are little-endian. A *varint* is unsigned LEB128. A *signed
-varint* is a zigzag-coded varint.
+### Conventions
+
+The key words MUST, MUST NOT, SHOULD and MAY are used as in RFC 2119. A
+*reader* is a program that opens a file and reads it; a *writer* is one
+that creates or changes it. A rule for "the file" binds every writer: a
+file that breaks it is *invalid*, and a reader that finds an invalid file
+MUST report an error rather than return data from it. A reader MAY check
+less than every rule; the checksums (section 4) are the checks it MUST
+make.
+
+All fixed-size integers are little-endian. A *varint* is unsigned LEB128 of
+at most 10 bytes (64 bits); a longer one is invalid. A *signed varint* is a
+zigzag-coded varint: `(v << 1) ^ (v >> 63)`. A *u128 varint*, used for tree
+keys only, is LEB128 of at most 19 bytes. *XXH3-64* is the 64-bit XXH3 hash
+with seed 0; *sum32* is its low 32 bits. A column of *deltas* stores each
+value as the difference from the one before it, the first from zero.
+
+Byte tables give offsets from the start of the structure; a field after a
+varint has no fixed offset and is marked `+`.
 
 ## 1. Coordinates and tiles
 
@@ -76,7 +92,7 @@ member + 4 per member vertex). The bound on a block is 65 536 by default.
 The bulk build chooses roots top-down. For a tile, if the weight of
 everything homed in its subtree is at most the bound, the subtree is one
 block of that tile. Otherwise the elements homed exactly at the tile stay
-with the tile and each child is treated in turn. The prototype's build
+with the tile and each child is treated in turn. The reference implementation's build
 sorts its input into the tiles of zoom 11 first (`--part-zoom`). It applies
 the rule to each of them, and once more from the world tile to the features
 homed above zoom 11. A sparse area that would fit one block of a larger
@@ -105,16 +121,22 @@ removed.
 
 ## 3. Block encoding
 
-```
-block   = version:u8 (2)  address:u64  nframes:varint  frame-header*  header_sum:u32
-          frame-data*
-header  = id:u8  raw_len:varint  comp_len:varint  sum:u32
-```
+| Offset | Size | Field |
+|-------:|-----:|-------|
+| 0 | 1 | block version, 2 |
+| 1 | 8 | address (section 1) |
+| 9 | varint | *n*, number of frames, at most 16 |
+| + | *n* × | frame header: id u8, raw_len varint, comp_len varint, sum u32 |
+| + | 4 | header_sum: sum32 of every byte of the block before it |
+| + | | frame data, in the order of the frame headers |
 
-Frame data follow in header order. `comp_len` is the stored length of a
-zstd frame, or 0 when the frame is stored uncompressed with length
-`raw_len`. Frames with no content are absent, and a frame ID appears at
-most once. A reader inflates only the frames it wants.
+Frame data follow in header order, with nothing between them; the block
+ends with the last frame. `comp_len` is the stored length of a zstd frame
+that inflates to exactly `raw_len` bytes, or 0 when the frame is stored
+uncompressed with length `raw_len`. Frames with no content are absent, and a
+frame ID appears at most once. A reader inflates only the frames it wants.
+A frame ID above 15 or a block version other than 2 makes the block
+invalid.
 
 `address` is the block's address (section 1: tile and part number). A
 reader that follows a directory entry to a block checks that the block
@@ -257,28 +279,37 @@ of these bits. Version 1.0 defines one:
 Every extent other than a block or a journal segment (tree nodes, the
 free-space snapshot) is an envelope:
 
-```
-envelope = kind:u8  flags:u8  raw_len:varint  stored_len:varint  payload  checksum:u64
-```
+| Offset | Size | Field |
+|-------:|-----:|-------|
+| 0 | 1 | kind: 1 directory tree node, 2 ID map tree node, 3 reference tree node, 4 free-space snapshot |
+| 1 | 1 | flags: bit 0 set when the payload is compressed; the other bits zero |
+| 2 | varint | raw_len, the payload's length inflated, at most 2³⁰ |
+| + | varint | stored_len, the payload's length in the file, at most 2³⁰ |
+| + | stored_len | payload: a zstd frame when flags bit 0 is set, otherwise raw_len bytes |
+| + | 8 | XXH3-64 of every byte of the envelope before it |
 
-`flags` bit 0 says the payload is a zstd frame inflating to `raw_len`
-bytes; otherwise `stored_len` equals `raw_len`. The checksum is XXH3-64 of
-every byte before it. The kind names what the extent holds (1 directory
-tree node, 2 ID map tree node, 3 reference tree node, 4 free-space
-snapshot), and a reader checks it. An
-extent may be longer than its envelope; the bytes after it are ignored.
+Without compression, `stored_len` equals `raw_len`. A reader checks the
+kind against what the pointer it followed expects. An extent may be longer
+than its envelope; the bytes after it are ignored.
 
 ### Trees
 
 An index that changes with the data is a copy-on-write B+tree of `u128`
 keys. A node is the payload of an envelope:
 
-```
-node        = level:u8  generation:varint  count:varint  key-delta{count}  entry{count}
-leaf entry  = value, delta coded against the previous value of the node
-inner entry = child offset in units (signed delta from the previous child)
-              child length:varint  child generation:varint  entries below:varint
-```
+| Offset | Size | Field |
+|-------:|-----:|-------|
+| 0 | 1 | level: 0 for a leaf |
+| 1 | varint | generation of the commit that wrote the node |
+| + | varint | *n*, number of entries |
+| + | *n* u128 varints | keys, as deltas |
+| + | *n* × | entries |
+
+A leaf entry is a value, coded against the previous value of the node (the
+codings follow the trees below). An inner entry is the child's offset in
+units as a signed varint delta from the previous child's (the first from
+zero), the child's length in bytes, its generation and the number of leaf
+entries below it, each a varint. The node's bytes end with its last entry.
 
 Level 0 is a leaf. Keys ascend strictly within a node and are LEB128
 deltas from the previous key, the first from zero. In an inner node the key
@@ -290,8 +321,8 @@ space that was reused since reads as an error, not as other data. The
 superblock gives the root and the height (0 for an empty tree, 1 for a
 single leaf); the root's own generation is not checked.
 
-How large nodes are is the writer's choice; a reader accepts nodes of up to
-64 KiB inflated. The prototype writes leaves of about 2 KiB and inner nodes
+How large nodes are is the writer's choice, up to 64 KiB inflated; a larger
+node makes the file invalid. The reference implementation writes leaves of about 2 KiB and inner nodes
 of about 4 KiB before compression, splits nodes that grow past that, and
 merges a node that shrinks below a quarter of it with a neighbour. A commit
 rewrites the leaves that change and the inner nodes on their paths, and
@@ -347,27 +378,34 @@ be in use refers to it. The state is kept as a snapshot plus a journal.
 snapshot = end:varint  retired_below:varint
            nfree:varint  (offset delta:varint  length:varint){nfree}
            ngroups:varint  (generation:varint  n:varint  (offset delta  length){n}){ngroups}
-segment  = kind:u8=8  zero:u8{3}  prev_used:u32  prev_offset:u64  prev_length:u32  zero:u32
-           checksum:u64  record*
-record   = length:u32  payload  checksum:u64
-payload  = generation:varint  retired_below:varint
+record   = generation:varint  retired_below:varint
            nalloc:varint  (offset delta  length){nalloc}
            nfree:varint   (offset delta  length){nfree}
 ```
 
+A journal segment is a 32-byte header followed by framed records:
+
+| Offset | Size | Field |
+|-------:|-----:|-------|
+| 0 | 1 | kind, 8 |
+| 1 | 3 | zero |
+| 4 | 4 | committed bytes of the previous segment, u32 |
+| 8 | 8 | byte offset of the previous segment, u64; 0 if none |
+| 16 | 4 | byte length of the previous segment, u32 |
+| 20 | 4 | zero |
+| 24 | 8 | XXH3-64 of bytes 0 to 24 |
+| 32 | | records: payload length u32, payload, XXH3-64 of the length and payload |
+
 All offsets and lengths are in units, and offsets ascend within a list,
 each coded as the difference from the one before. The snapshot is the
-payload of an envelope (kind 5); `end` is the end of the file it describes.
+payload of an envelope (kind 4); `end` is the end of the file it describes.
 The snapshot's free extents are free; its groups are the deferred extents by
 generation; deferred extents of generations below `retired_below` have
 already been made free.
 
-Journal segments are not envelopes. A segment's checksum is XXH3-64 of its
-first 24 bytes; it names the segment before it (offset and length in bytes,
-and how many of its bytes are committed; zero for the first segment after
-the snapshot). A record's checksum is XXH3-64 of its length field and
-payload. The superblock names the newest segment (root slot 7) and the bytes
-of it that are committed; a reader follows the segments back to the first,
+Journal segments are not envelopes. A segment names the segment before it,
+or none for the first segment after the snapshot. The superblock names the
+newest segment (root slot 6) and the bytes of it that are committed; a reader follows the segments back to the first,
 then applies their records in order to the snapshot. For each record:
 
 1. the deferred extents of generations below `retired_below` become free;
@@ -382,9 +420,10 @@ end. A record lists, among its allocations, the segment it opened, if any.
 
 A commit appends one record after the committed bytes of the newest
 segment, or opens a new segment when the record does not fit. When the
-journal would grow past twice the snapshot (the prototype also waits until
-it holds 1 MiB), the commit instead writes a new snapshot that describes the
-state after the commit, and releases the old snapshot and all segments. A
+journal would grow past twice the snapshot (the reference implementation
+also waits until it holds 1 MiB), the commit instead writes a new snapshot
+that describes the state after the commit, and releases the old snapshot
+and all segments. A
 writer that finds deferred extents may make free those of generations no
 reader uses; with no readers, everything released before the current
 generation.
@@ -417,14 +456,18 @@ no reader uses a generation below g. Readers say which generation they use
 in a lock file next to the data file, named after it with `.lock`
 appended:
 
-```
-header = magic "MOSAICLK"  version:u32 = 1  0:u32  device:u64  inode:u64
-         0{32}                      (the writer locks byte 32)
-slot   = generation:u64  pid:u64  nonce:u64  0:u64       (512 slots from byte 64)
-```
+| Offset | Size | Field |
+|-------:|-----:|-------|
+| 0 | 8 | magic `MOSAICLK` |
+| 8 | 4 | version, 1 |
+| 12 | 4 | zero |
+| 16 | 8 | device of the data file |
+| 24 | 8 | inode of the data file |
+| 32 | 32 | zero; the writer locks byte 32 |
+| 64 | 512 × 32 | reader slots: generation u64, process ID u64, nonce u64, zero u64 |
 
-Integers are little-endian; device and inode are those of the data file,
-and a header that names another file is rewritten. All fields are read and
+Device and inode are those of the data file, and a header that names
+another file is rewritten. All fields are read and
 written as aligned 64-bit atomics through a shared mapping.
 
 - **Writer.** Holds a write lock on byte 32 for as long as it has the file
@@ -502,17 +545,99 @@ apply-changes`.
 - **One element by ID**: the ID map's run at or below the ID, then the
   block.
 
-## 8. Limits of the prototype
+## 8. Limits
+
+Of the format:
+
+- Element IDs are at least 0 and below 2⁶². Files with negative IDs (from
+  editors) cannot be stored.
+- Node coordinates are within ±180° and ±90°.
+- One version per element: a file holds no history.
+- A tile has at most 65 536 blocks; a tree node inflates to at most
+  64 KiB; a block has at most 16 frames.
+- Elements without geometry are grouped 4096 IDs to a tile and are found by
+  ID only.
+
+Of the reference implementation, not of the format:
 
 - Blocks are never merged. A region that loses most of its data keeps small
   blocks.
-- Element IDs must be at least 0 and below 2⁶²: files with negative IDs
-  (from editors) are refused at build. Node coordinates must be within ±180° and ±90°.
-- One version per element: history files are refused at build.
 - The bulk build needs input sorted by type and ID, as planet files and
   osmium output are. It keeps the coordinates of every node, 8 bytes each,
   in a mapped temporary file, and is fast only while that file fits in
   memory: 82 GiB for a planet.
-- Elements without geometry are grouped 4096 IDs to a tile and are found by
-  ID only.
-- A tile has at most 65 536 blocks.
+
+## 9. Conformance and compatibility
+
+### What a reader must do
+
+A reader:
+
+- MUST refuse a file whose superblock slots both fail their checksum.
+- MUST refuse a file whose chosen superblock has a magic other than
+  `\x89MOSAIC\n`, a major version other than 1, or an `incompat` bit it does
+  not know; and MUST NOT fall back to the other slot in that case
+  (section 4).
+- MUST NOT write to a file with a `ro_compat` bit it does not know.
+- MUST check the checksum of every structure it reads: block header and
+  each frame it inflates, envelope, journal segment header and record.
+- MUST check that a block reached through the directory names the address
+  of its entry, that a tree node has the kind, level and generation its
+  pointer names, and that every offset and length stays within the extent
+  or frame that holds it.
+- MUST treat an extent that starts in the superblocks or ends past the
+  superblock's end of file as invalid.
+- SHOULD register in the lock file (section 5) when it can, and otherwise
+  check the generation at the end of a read.
+
+A reader MAY ignore the replication fields, the creator and the bounding
+box, and MAY read frames, trees and extents in any order.
+
+### What a writer must do
+
+A writer:
+
+- MUST hold the writer lock while the file is open for writing.
+- MUST follow the commit order of section 5, and MUST NOT write to an
+  extent that a superblock slot, or a generation a registered reader uses,
+  can reach.
+- MUST write every rule of sections 1 to 6 that is stated of the file:
+  element order, home tiles and roots, the ID maps and the reference tree
+  in step with the blocks, the counts in the superblock.
+- MUST write the lowest minor version that has every field it writes, and
+  set only feature bits it implements.
+- MAY choose block bounds, node sizes, compression levels and where in
+  the file extents go. Two files with the same elements MAY differ in
+  bytes. The reference implementation's bulk build gives the same bytes
+  for the same input and options, whatever the number of threads; that is
+  a property of the implementation, not of the format.
+
+### Versions
+
+The magic and the major version are frozen at `\x89MOSAIC\n` and 1. A
+change that a reader of version 1.0 would misread needs a new major
+version, and a 1.x reader refuses such a file.
+
+A minor version MAY:
+
+- append fields to the superblock before its checksum and raise the header
+  length (section 4); a reader that does not know them reads the fields it
+  knows;
+- define new feature bits. Everything a minor version adds that a 1.0
+  reader would misread, such as a new frame, a new envelope kind, a new
+  tree or a new coding of a value, is behind an `incompat` bit; a part that
+  such a reader could read but must not update is behind a `ro_compat`
+  bit; a part it may ignore is behind a `compat` bit.
+
+A minor version MUST NOT change the meaning of a field, frame, envelope
+kind or coding that 1.0 defines. A file that sets no feature bit unknown
+to 1.0 is readable by every 1.x reader.
+
+### Golden files
+
+`tests/data` holds a small extract (`fixture.osm.pbf`, OpenStreetMap data
+under the ODbL), its build (`fixture.mosaic`), a diff of the same area
+(`fixture.osc.gz`) and the file after the diff (`fixture-applied.mosaic`),
+with the digests of their elements (`digests.txt`). A version-1 reader
+MUST read both Mosaic files to those digests. They are written by
+`scripts/golden.sh` and change only with a new version of this document.

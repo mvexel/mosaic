@@ -270,6 +270,10 @@ impl Super {
 pub struct Source {
     file: File,
     mmap: Option<memmap2::Mmap>,
+    /// For a reader, the end of the file its superblock names: an extent
+    /// past it, or in the superblocks, is damage. None for a writer, which
+    /// reads what it wrote in the commit in progress.
+    bounds: Option<u64>,
 }
 
 impl Source {
@@ -281,7 +285,24 @@ impl Source {
         } else {
             None
         };
-        Ok(Source { file, mmap })
+        Ok(Source {
+            file,
+            mmap,
+            bounds: None,
+        })
+    }
+
+    fn check(&self, e: Extent) -> Result<()> {
+        if let Some(end) = self.bounds {
+            if e.off < 2 * SB_SIZE || e.off.checked_add(e.len as u64).is_none_or(|x| x > end) {
+                bail!(
+                    "extent of {} bytes at {} is outside the file's extents (they end at {end})",
+                    e.len,
+                    e.off
+                );
+            }
+        }
+        Ok(())
     }
 
     /// A scratch file, read and written with `pread` and `pwrite`.
@@ -303,6 +324,7 @@ impl Source {
 
     /// An extent read with `pread`.
     pub fn read(&self, e: Extent) -> Result<Vec<u8>> {
+        self.check(e)?;
         let mut buf = vec![0u8; e.len as usize];
         self.file
             .read_exact_at(&mut buf, e.off)
@@ -312,6 +334,7 @@ impl Source {
 
     /// An extent borrowed from the mapping.
     pub fn slice(&self, e: Extent) -> Result<&[u8]> {
+        self.check(e)?;
         let m = self.mmap.as_ref().context("store is not mapped")?;
         m.get(e.off as usize..e.off as usize + e.len as usize)
             .context("extent outside the file")
@@ -894,8 +917,7 @@ impl IdMapBuilder {
         Ok(())
     }
 
-    /// Close the last page and wait for the pool. Must not be called from
-    /// a thread of the pool.
+    /// Close the last page and wait for the pool.
     pub fn finish(&mut self) {
         self.flush();
         self.started = false;
@@ -903,7 +925,7 @@ impl IdMapBuilder {
         // Every sender but the ones the pool holds is gone after this, so
         // the loop ends when the last batch has arrived.
         self.encoded.0 = None;
-        while let Ok(batch) = self.encoded.1.recv() {
+        while let Some(batch) = crate::util::recv(&self.encoded.1) {
             self.done.extend(batch);
         }
         self.done.sort_unstable_by_key(|p| p.0);
@@ -1065,7 +1087,7 @@ impl Store {
                 sb = Some(s);
                 Ok(g)
             })?;
-            (Role::Reader(pin), sb.unwrap())
+            (Role::Reader(pin), sb.context("no superblock")?)
         };
         if writable && sb.ro_compat & !KNOWN_RO_COMPAT != 0 {
             bail!(
@@ -1074,7 +1096,11 @@ impl Store {
                 sb.ro_compat & !KNOWN_RO_COMPAT
             );
         }
-        let src = Arc::new(Source::new(file, !writable)?);
+        let mut src = Source::new(file, !writable)?;
+        if !writable {
+            src.bounds = Some(sb.file_end);
+        }
+        let src = Arc::new(src);
         let (droot, dheight) = sb.roots[ROOT_DIR];
         let dir = Directory::new(
             Tree::open(K_DIR_NODE, src.clone(), droot, dheight).context("directory")?,
@@ -1532,6 +1558,62 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Damaged superblocks give errors, never panics; the checksum is
+    /// usually made right again, so that the fields are read.
+    #[test]
+    fn damaged_superblocks_are_errors() {
+        use crate::util::fuzz::{mutate, no_panic, Rng};
+        let good = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/fixture-applied.mosaic")).unwrap();
+        let mut rng = Rng(0x5b);
+        for round in 0..20000 {
+            let slot = &good[(round % 2) * SB_SIZE as usize..(round % 2 + 1) * SB_SIZE as usize];
+            let mut bad = mutate(&mut rng, slot, 8);
+            if round % 8 != 0 && bad.len() >= sb::HEADER_LEN + 4 {
+                let n = u32::from_le_bytes(bad[sb::HEADER_LEN..sb::HEADER_LEN + 4].try_into().unwrap()) as usize;
+                if n + 8 <= bad.len() {
+                    let h = xxh3_64(&bad[..n]);
+                    bad[n..n + 8].copy_from_slice(&h.to_le_bytes());
+                }
+            }
+            no_panic(&format!("superblock round {round}"), || {
+                let _ = Super::from_bytes(&bad);
+            });
+        }
+    }
+
+    /// A damaged file is an error on opening or reading, never a panic.
+    #[test]
+    fn damaged_files_are_errors() {
+        use crate::util::fuzz::{no_panic, Rng};
+        let good = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/fixture-applied.mosaic")).unwrap();
+        let dir = std::env::temp_dir().join(format!("mosaic-fuzz-file-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut rng = Rng(0xf11e);
+        for round in 0..300 {
+            let mut bad = good.clone();
+            // Damage past the superblocks, where checksums do not hide it
+            // from the opener: some bytes, or a run of them.
+            for _ in 0..1 + rng.below(4) {
+                let at = 2 * SB_SIZE as usize + rng.below(bad.len() - 2 * SB_SIZE as usize);
+                let n = (1 + rng.below(64)).min(bad.len() - at);
+                for x in &mut bad[at..at + n] {
+                    *x = rng.next() as u8;
+                }
+            }
+            let p = dir.join(format!("f{round}.mosaic"));
+            std::fs::write(&p, &bad).unwrap();
+            no_panic(&format!("file round {round}"), || {
+                if let Ok(s) = Store::open(&p, false) {
+                    let _ = crate::verify::verify_with(&s, 1 << 16);
+                    let _ = crate::scan::digest_mosaic(&s, false);
+                }
+            });
+            std::fs::remove_file(&p).ok();
+            std::fs::remove_file(dir.join(format!("f{round}.mosaic.lock"))).ok();
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
     use std::collections::BTreeMap;
 
     #[test]
