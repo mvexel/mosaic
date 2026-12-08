@@ -15,7 +15,7 @@
 //! member, and the parent relations of those relations, recursively.
 
 use crate::batch::Batch;
-use crate::block::{Decoder, M_ALL, M_META, M_NT, M_NU, M_R, M_TAGS};
+use crate::block::{Decoder, M_ALL, M_GEOM, M_META, M_NT, M_NU, M_R, M_TAGS};
 use crate::pbfwrite::PbfSink;
 use crate::store::{Directory, Extent, Store, REL};
 use crate::tile::{ux, uy, BBox, Tile, NO_COORD, ZMAX};
@@ -246,7 +246,8 @@ pub fn extract(store: &mut Store, bbox: &BBox, sink: &PbfSink) -> Result<Extract
     Ok(st)
 }
 
-/// Every element of the file.
+/// Every element of the file. Coordinates of way nodes and relation members
+/// are not inflated: a PBF does not hold them.
 pub fn export(store: &Store, sink: &PbfSink) -> Result<()> {
     let blocks = store.dir.iter()?;
     blocks
@@ -256,7 +257,7 @@ pub fn export(store: &Store, sink: &PbfSink) -> Result<()> {
             |(dec, b), (addr, ext)| -> Result<()> {
                 let dec = dec.as_mut().map_err(|e| anyhow::anyhow!("{e}"))?;
                 b.clear();
-                dec.decode(&store.block(*addr, *ext)?, M_ALL, b)?;
+                dec.decode(&store.block(*addr, *ext)?, M_ALL & !M_GEOM, b)?;
                 let n: Vec<u32> = (0..b.n_id.len() as u32).collect();
                 let w: Vec<u32> = (0..b.w_id.len() as u32).collect();
                 let r: Vec<u32> = (0..b.r_id.len() as u32).collect();

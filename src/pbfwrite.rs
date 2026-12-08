@@ -2,21 +2,25 @@
 //! order from any thread and writes a PBF sorted by type and ID.
 //!
 //! The sink buckets elements by type and ID range into scratch storage, then
-//! writes the buckets in order, so memory is bounded by one bucket per
-//! thread whatever the output size.
+//! writes the buckets in order, so memory is bounded by a few buckets per
+//! thread whatever the output size. The output depends only on the elements
+//! added, not on the number of threads or the order of the calls.
 
-use crate::batch::{Batch, Intern};
+use crate::batch::{Batch, Intern, StrMap};
 use crate::spill::{Spill, Workers};
 use crate::store::Super;
 use crate::tile::BBox;
+use crate::util::{in_order, Window};
 use anyhow::{Context, Result};
 use flate2::write::ZlibEncoder;
 use flate2::Compression;
-use rayon::prelude::*;
+
 use std::collections::HashMap;
 use std::fs::File;
+use rayon::prelude::*;
 use std::io::{BufWriter, Write};
 use std::path::Path;
+use std::sync::Mutex;
 
 fn pv(buf: &mut Vec<u8>, mut v: u64) {
     while v >= 0x80 {
@@ -45,29 +49,36 @@ fn field_varint(buf: &mut Vec<u8>, field: u32, v: u64) {
     pv(buf, v);
 }
 
-/// Block-local string table; index 0 is the empty string.
-struct Table {
-    map: HashMap<u32, u32>,
+/// Block-local string table; index 0 is the empty string. Strings are
+/// numbered in the order of first use. `slots` maps a string id of the
+/// batch to its index, zero where it has none; it is all zero again when
+/// the table is dropped, so one vector serves every block of a batch.
+struct Table<'a> {
+    slots: &'a mut Vec<u32>,
     order: Vec<u32>,
 }
 
-impl Table {
-    fn new() -> Self {
+impl<'a> Table<'a> {
+    fn new(slots: &'a mut Vec<u32>, b: &Batch) -> Self {
+        if slots.len() < b.strings.len() {
+            slots.resize(b.strings.len(), 0);
+        }
         Table {
-            map: HashMap::new(),
+            slots,
             order: vec![0],
         }
     }
+    #[inline]
     fn get(&mut self, sid: u32) -> u32 {
         if sid == 0 {
             return 0;
         }
-        let next = self.order.len() as u32;
-        let e = *self.map.entry(sid).or_insert(next);
-        if e == next {
+        let e = &mut self.slots[sid as usize];
+        if *e == 0 {
+            *e = self.order.len() as u32;
             self.order.push(sid);
         }
-        e
+        *e
     }
     fn encode(&self, b: &Batch) -> Vec<u8> {
         let mut out = Vec::new();
@@ -75,6 +86,14 @@ impl Table {
             field_bytes(&mut out, 1, b.strings.get(sid));
         }
         out
+    }
+}
+
+impl Drop for Table<'_> {
+    fn drop(&mut self) {
+        for &sid in &self.order {
+            self.slots[sid as usize] = 0;
+        }
     }
 }
 
@@ -113,9 +132,16 @@ impl PbfHeader {
     }
 }
 
-/// One PrimitiveBlock holding the given rows of one element type.
-fn primitive_block(b: &Batch, kind: u8, rows: &[u32], meta: bool) -> Vec<u8> {
-    let mut st = Table::new();
+/// One PrimitiveBlock holding the given rows of one element type. `slots`
+/// is scratch space for the string table.
+fn primitive_block(
+    b: &Batch,
+    kind: u8,
+    rows: &[u32],
+    meta: bool,
+    slots: &mut Vec<u32>,
+) -> Vec<u8> {
+    let mut st = Table::new(slots, b);
     let mut group = Vec::new();
     match kind {
         0 => {
@@ -244,14 +270,27 @@ fn primitive_block(b: &Batch, kind: u8, rows: &[u32], meta: bool) -> Vec<u8> {
     block
 }
 
-/// A framed blob: length, BlobHeader, Blob with zlib data.
-fn blob(ty: &str, raw: &[u8]) -> Result<Vec<u8>> {
-    let mut z = ZlibEncoder::new(Vec::with_capacity(raw.len() / 3 + 64), Compression::new(6));
-    z.write_all(raw).context("zlib")?;
-    let zdata = z.finish().context("zlib")?;
-    let mut body = Vec::with_capacity(zdata.len() + 16);
-    field_varint(&mut body, 2, raw.len() as u64);
-    field_bytes(&mut body, 3, &zdata);
+/// A framed blob: length, BlobHeader, Blob with the data deflated at the
+/// given zlib level, or stored as it is without one.
+fn blob(ty: &str, raw: &[u8], zlib: Option<u32>) -> Result<Vec<u8>> {
+    let mut body;
+    match zlib {
+        Some(level) => {
+            let mut z = ZlibEncoder::new(
+                Vec::with_capacity(raw.len() / 3 + 64),
+                Compression::new(level),
+            );
+            z.write_all(raw).context("zlib")?;
+            let zdata = z.finish().context("zlib")?;
+            body = Vec::with_capacity(zdata.len() + 16);
+            field_varint(&mut body, 2, raw.len() as u64);
+            field_bytes(&mut body, 3, &zdata);
+        }
+        None => {
+            body = Vec::with_capacity(raw.len() + 16);
+            field_bytes(&mut body, 1, raw);
+        }
+    }
     let mut head = Vec::new();
     field_bytes(&mut head, 1, ty.as_bytes());
     field_varint(&mut head, 3, body.len() as u64);
@@ -262,7 +301,7 @@ fn blob(ty: &str, raw: &[u8]) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-fn header_blob(hd: &PbfHeader) -> Result<Vec<u8>> {
+fn header_blob(hd: &PbfHeader, zlib: Option<u32>) -> Result<Vec<u8>> {
     let mut h = Vec::new();
     if let Some(bb) = hd.bbox {
         // HeaderBBox: left, right, top, bottom in nanodegrees.
@@ -286,108 +325,389 @@ fn header_blob(hd: &PbfHeader) -> Result<Vec<u8>> {
     if !hd.repl_url.is_empty() {
         field_bytes(&mut h, 34, hd.repl_url.as_bytes());
     }
-    blob("OSMHeader", &h)
+    blob("OSMHeader", &h, zlib)
 }
 
-/// IDs per bucket: 2^24. Buckets are what the final pass holds in memory.
-const BUCKET_SHIFT: u32 = 24;
+/// IDs per bucket, as a power of two, by element type: 2^24 nodes, 2^21
+/// ways, 2^18 relations. A bucket is the most the final pass holds of one
+/// range of IDs, so a range that the file holds whole stays below about
+/// 1 GiB in memory.
+const BUCKET_SHIFT: [u32; 3] = [24, 21, 18];
+/// Consecutive buckets are encoded together until they hold this many
+/// elements, so that a sparse output is not cut into small blocks.
+const GROUP_ROWS: u64 = 64_000;
 const ENTITIES_PER_BLOCK: usize = 8000;
+/// Bound on the estimated size of a PrimitiveBlock before compression. The
+/// PBF format allows 32 MiB; readers such as osmium refuse more.
+const BLOCK_BYTES: usize = 16 << 20;
+
+/// Bytes an element can take in a PrimitiveBlock at most, its strings
+/// counted as if no other element shared them.
+fn max_bytes(b: &Batch, kind: u8, row: u32) -> usize {
+    let r = row as usize;
+    let s = |sid: u32| b.strings.get(sid).len() + 16;
+    let (meta, tags, keys, vals) = match kind {
+        0 => (&b.n_meta[r], b.n_tag[r], &b.nt_key, &b.nt_val),
+        1 => (&b.w_meta[r], b.w_tag[r], &b.wt_key, &b.wt_val),
+        _ => (&b.r_meta[r], b.r_tag[r], &b.rt_key, &b.rt_val),
+    };
+    let mut n = 128 + s(meta.user);
+    for i in tags.range() {
+        n += s(keys[i]) + s(vals[i]);
+    }
+    match kind {
+        1 => n += 10 * b.w_ref[r].len as usize,
+        2 => {
+            for m in b.r_mem[r].range() {
+                n += 11 + s(b.m_role[m]);
+            }
+        }
+        _ => {}
+    }
+    n
+}
+
+/// Cut rows into blocks of at most `ENTITIES_PER_BLOCK` elements and
+/// `BLOCK_BYTES` estimated bytes.
+fn block_rows<'a>(b: &Batch, kind: u8, rows: &'a [u32]) -> Vec<&'a [u32]> {
+    let mut out = Vec::new();
+    let (mut start, mut bytes) = (0, 0);
+    for (i, &r) in rows.iter().enumerate() {
+        let n = max_bytes(b, kind, r);
+        if i > start && (i - start == ENTITIES_PER_BLOCK || bytes + n > BLOCK_BYTES) {
+            out.push(&rows[start..i]);
+            (start, bytes) = (i, 0);
+        }
+        bytes += n;
+    }
+    if start < rows.len() {
+        out.push(&rows[start..]);
+    }
+    out
+}
+
+/// Consecutive buckets of one element type, encoded: element type, count,
+/// framed blobs.
+struct Encoded {
+    kind: usize,
+    count: u64,
+    bytes: Vec<u8>,
+}
+
+/// Consecutive buckets of one element type: the type, and the scratch
+/// chunks of each bucket.
+struct Group<'a> {
+    kind: u8,
+    chunks: Vec<&'a [(u64, u32)]>,
+}
+
+fn encode_group(spill: &Spill, g: &Group, meta: bool, zlib: Option<u32>) -> Result<Encoded> {
+    let kind = g.kind;
+    let mut b = Batch::new();
+    for c in &g.chunks {
+        spill.load(c, &mut b)?;
+    }
+    let ids: &[i64] = match kind {
+        0 => &b.n_id,
+        1 => &b.w_id,
+        _ => &b.r_id,
+    };
+    let mut keyed: Vec<(i64, u32)> = ids.iter().zip(0..).map(|(&id, r)| (id, r)).collect();
+    keyed.sort_unstable();
+    keyed.dedup_by_key(|k| k.0);
+    let rows: Vec<u32> = keyed.into_iter().map(|k| k.1).collect();
+    // The blocks of a large group are encoded in parallel too, so one
+    // dense range of IDs does not hold the rest back.
+    let blobs = block_rows(&b, kind, &rows)
+        .par_iter()
+        .map_init(Vec::new, |slots, c| {
+            blob("OSMData", &primitive_block(&b, kind, c, meta, slots), zlib)
+        })
+        .collect::<Result<Vec<Vec<u8>>>>()?;
+    Ok(Encoded {
+        kind: kind as usize,
+        count: rows.len() as u64,
+        bytes: blobs.concat(),
+    })
+}
+
+/// Key of the bucket of an element: type in the top bits, then the range of
+/// IDs. Keys sort as the output does.
+#[inline]
+fn bucket(kind: u8, id: i64) -> u64 {
+    ((kind as u64) << 48) | (id as u64 >> BUCKET_SHIFT[kind as usize])
+}
 
 pub struct PbfSink {
     header: PbfHeader,
     spill: Spill,
     workers: Workers,
-    limit: usize,
+    /// Elements added to each bucket. Which buckets are encoded together
+    /// follows from these counts, not from the scratch chunks, whose sizes
+    /// depend on the threads.
+    rows: Mutex<HashMap<u64, u64>>,
+    /// Deflate level of the blobs; none to store them as they are.
+    zlib: Option<u32>,
 }
+
+/// Heap the buffers of all threads may hold before they are spilled.
+const SPILL_BUDGET: usize = 256 << 20;
+/// A buffer is spilled when it grows past this.
+const SPILL_LIMIT: usize = 128 << 10;
+/// Scratch bytes of the groups under way in the final pass.
+const WRITE_WINDOW: u64 = 32 << 20;
 
 impl PbfSink {
     pub fn new(tmp: &Path, header: PbfHeader) -> Result<PbfSink> {
         Ok(PbfSink {
             header,
             spill: Spill::create(tmp, "pbfsink")?,
-            workers: Workers::new(2 << 30)?,
-            limit: 512 << 10,
+            workers: Workers::new(SPILL_BUDGET)?,
+            rows: Mutex::new(HashMap::new()),
+            zlib: Some(6),
         })
     }
 
-    /// Add rows of `src`. Callable from any thread.
+    /// Deflate the blobs at this zlib level (0 to 9), or store them
+    /// uncompressed with `None`. The default is 6, as osmium writes.
+    pub fn compression(mut self, zlib: Option<u32>) -> PbfSink {
+        self.zlib = zlib;
+        self
+    }
+
+    /// Add rows of `src`. Callable from any thread. The coordinates of way
+    /// nodes and relation members are not kept: a PBF does not hold them.
     pub fn add(&self, src: &Batch, nodes: &[u32], ways: &[u32], rels: &[u32]) -> Result<()> {
         if nodes.is_empty() && ways.is_empty() && rels.is_empty() {
             return Ok(());
         }
-        let mut w = self.workers.get()?;
-        let mut map = Intern::default();
-        let mut last = usize::MAX;
-        for &r in nodes {
-            let i = w.slot(src.n_id[r as usize] as u64 >> BUCKET_SHIFT);
-            if i != last {
-                map.reset();
-                last = i;
+        let mut counts: Vec<(u64, u64)> = Vec::new();
+        let mut count = |key: u64| match counts.last_mut() {
+            Some(c) if c.0 == key => c.1 += 1,
+            _ => counts.push((key, 1)),
+        };
+        {
+            let mut w = self.workers.get()?;
+            let mut map = Intern::default();
+            let mut last = usize::MAX;
+            for &r in nodes {
+                let key = bucket(0, src.n_id[r as usize]);
+                count(key);
+                let i = w.slot(key);
+                if i != last {
+                    map.reset();
+                    last = i;
+                }
+                w.batches[i].copy_node(src, r, &mut map);
             }
-            w.batches[i].copy_node(src, r, &mut map);
-        }
-        for &r in ways {
-            let i = w.slot((1 << 48) | (src.w_id[r as usize] as u64 >> BUCKET_SHIFT));
-            if i != last {
-                map.reset();
-                last = i;
+            for &r in ways {
+                let key = bucket(1, src.w_id[r as usize]);
+                count(key);
+                let i = w.slot(key);
+                if i != last {
+                    map.reset();
+                    last = i;
+                }
+                copy_way(&mut w.batches[i], src, r, &mut map);
             }
-            w.batches[i].copy_way(src, r, &mut map);
-        }
-        for &r in rels {
-            let i = w.slot((2 << 48) | (src.r_id[r as usize] as u64 >> BUCKET_SHIFT));
-            if i != last {
-                map.reset();
-                last = i;
+            for &r in rels {
+                let key = bucket(2, src.r_id[r as usize]);
+                count(key);
+                let i = w.slot(key);
+                if i != last {
+                    map.reset();
+                    last = i;
+                }
+                copy_rel(&mut w.batches[i], src, r, &mut map);
             }
-            w.batches[i].copy_rel(src, r, &mut map);
+            w.after_block(SPILL_LIMIT, &self.spill)?;
         }
-        w.after_block(self.limit, &self.spill)
+        let mut rows = self.rows.lock().map_err(|_| anyhow::anyhow!("sink lock"))?;
+        for (key, n) in counts {
+            *rows.entry(key).or_default() += n;
+        }
+        Ok(())
     }
 
-    /// Write the PBF. Returns the element counts; an element added more
-    /// than once is written once.
+    /// Write the PBF to `out`, or to standard output if `out` is `-`.
+    /// Returns the element counts; an element added more than once is
+    /// written once.
+    ///
+    /// A device or a pipe is written in place. A file is written under
+    /// another name and renamed when it is complete, so a failed export
+    /// leaves no file that looks like a PBF.
     pub fn finish(self, out: &Path) -> Result<[u64; 3]> {
-        self.workers.flush_all(&self.spill)?;
-        let (_, parts) = self.spill.take_index()?;
-        let mut f = BufWriter::with_capacity(
-            1 << 20,
-            File::create(out).with_context(|| format!("create {}", out.display()))?,
-        );
-        f.write_all(&header_blob(&self.header)?).context("write header")?;
-        let mut counts = [0u64; 3];
-        let threads = rayon::current_num_threads().max(1);
-        for group in parts.chunks(threads) {
-            let outs: Vec<Result<(usize, u64, Vec<Vec<u8>>)>> = group
-                .par_iter()
-                .map(|(key, chunks)| {
-                    let kind = (key >> 48) as u8;
-                    let mut b = Batch::new();
-                    self.spill.load(chunks, &mut b)?;
-                    let ids: &[i64] = match kind {
-                        0 => &b.n_id,
-                        1 => &b.w_id,
-                        _ => &b.r_id,
-                    };
-                    let mut rows: Vec<u32> = (0..ids.len() as u32).collect();
-                    rows.sort_unstable_by_key(|&r| ids[r as usize]);
-                    rows.dedup_by_key(|r| ids[*r as usize]);
-                    let blobs = rows
-                        .chunks(ENTITIES_PER_BLOCK)
-                        .map(|c| blob("OSMData", &primitive_block(&b, kind, c, self.header.meta)))
-                        .collect::<Result<Vec<_>>>()?;
-                    Ok((kind as usize, rows.len() as u64, blobs))
-                })
-                .collect();
-            for o in outs {
-                let (kind, n, blobs) = o?;
-                counts[kind] += n;
-                for bl in blobs {
-                    f.write_all(&bl).context("write blob")?;
-                }
+        if out == Path::new("-") {
+            let stdout = std::io::stdout();
+            return self.write(&mut BufWriter::with_capacity(1 << 20, stdout.lock()));
+        }
+        if std::fs::metadata(out).is_ok_and(|m| !m.is_file()) {
+            let f = File::options()
+                .write(true)
+                .open(out)
+                .with_context(|| format!("open {}", out.display()))?;
+            return self.write(&mut BufWriter::with_capacity(1 << 20, f));
+        }
+        let mut part = out.as_os_str().to_owned();
+        part.push(".partial");
+        let part = std::path::PathBuf::from(part);
+        let res = File::create(&part)
+            .with_context(|| format!("create {}", part.display()))
+            .and_then(|f| self.write(&mut BufWriter::with_capacity(1 << 20, f)));
+        match res {
+            Ok(counts) => {
+                std::fs::rename(&part, out)
+                    .with_context(|| format!("rename {} to {}", part.display(), out.display()))?;
+                Ok(counts)
+            }
+            Err(e) => {
+                std::fs::remove_file(&part).ok();
+                Err(e)
             }
         }
+    }
+
+    /// Groups of buckets are sorted and encoded in parallel and written in
+    /// order. Groups are started while those under way weigh less than a
+    /// bound, and not too far ahead of the writer, so memory stays bounded
+    /// when one group is large or slow.
+    fn write(self, f: &mut impl Write) -> Result<[u64; 3]> {
+        let PbfSink {
+            header,
+            spill,
+            workers,
+            rows,
+            zlib,
+        } = self;
+        workers.flush_all(&spill)?;
+        // The buffers keep their capacity after a flush.
+        drop(workers);
+        let rows = rows.into_inner().map_err(|_| anyhow::anyhow!("sink lock"))?;
+        let (_, parts) = spill.take_index()?;
+        let mut groups: Vec<Group> = Vec::new();
+        let mut in_last = 0;
+        for (key, chunks) in &parts {
+            let kind = (key >> 48) as u8;
+            match groups.last_mut() {
+                Some(g) if g.kind == kind && in_last < GROUP_ROWS => g.chunks.push(chunks),
+                _ => {
+                    groups.push(Group {
+                        kind,
+                        chunks: vec![chunks],
+                    });
+                    in_last = 0;
+                }
+            }
+            in_last += rows.get(key).copied().unwrap_or(0);
+        }
+        f.write_all(&header_blob(&header, zlib)?).context("write header")?;
+        let mut counts = [0u64; 3];
+        // A group weighs its scratch bytes. What it holds while it is
+        // encoded is some 30 times that.
+        in_order(
+            &groups,
+            Window {
+                active: WRITE_WINDOW,
+                waiting: 2 * WRITE_WINDOW,
+            },
+            |g| g.chunks.iter().flat_map(|c| c.iter()).map(|c| c.1 as u64).sum(),
+            |g| encode_group(&spill, g, header.meta, zlib),
+            |e| {
+                let e = e?;
+                counts[e.kind] += e.count;
+                f.write_all(&e.bytes).context("write blob")
+            },
+        )?;
         f.flush().context("flush")?;
         Ok(counts)
     }
 }
+
+/// Copy a way without the coordinates of its nodes.
+fn copy_way(dst: &mut Batch, src: &Batch, row: u32, map: &mut Intern) {
+    let r = row as usize;
+    let mut meta = src.w_meta[r];
+    meta.user = map.map(src, dst, meta.user);
+    dst.push_way(src.w_id[r], meta);
+    for i in src.w_tag[r].range() {
+        let k = map.map(src, dst, src.wt_key[i]);
+        let v = map.map(src, dst, src.wt_val[i]);
+        dst.push_way_tag(k, v);
+    }
+    for &id in src.way_refs(row) {
+        dst.push_way_ref(id, 0, 0);
+    }
+}
+
+/// Copy a relation without the geometry of its members and its rings.
+fn copy_rel(dst: &mut Batch, src: &Batch, row: u32, map: &mut Intern) {
+    let r = row as usize;
+    let mut meta = src.r_meta[r];
+    meta.user = map.map(src, dst, meta.user);
+    dst.push_rel(src.r_id[r], meta);
+    for i in src.r_tag[r].range() {
+        let k = map.map(src, dst, src.rt_key[i]);
+        let v = map.map(src, dst, src.rt_val[i]);
+        dst.push_rel_tag(k, v);
+    }
+    for m in src.r_mem[r].range() {
+        let role = map.map(src, dst, src.m_role[m]);
+        dst.push_member(src.m_type[m], src.m_ref[m], role);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::batch::{Meta, MEMBER_NODE};
+
+    /// 8000 relations of 500 members whose IDs jump far apart take more
+    /// than the 32 MiB a PrimitiveBlock may hold. They must be cut into
+    /// several blocks that a reader accepts.
+    #[test]
+    fn large_relations_are_cut_into_blocks_a_reader_accepts() {
+        let dir = std::env::temp_dir().join(format!("mosaic-pbfsink-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut b = Batch::new();
+        let role = b.strings.intern(b"outer");
+        for id in 1..=8000i64 {
+            b.push_rel(id, Meta::default());
+            for m in 0..500i64 {
+                let r = if m & 1 == 0 { m + 1 } else { (1 << 61) + m };
+                b.push_member(MEMBER_NODE, r, role);
+            }
+        }
+        let rows: Vec<u32> = (0..8000).collect();
+        let blocks = block_rows(&b, 2, &rows);
+        assert!(blocks.len() > 1);
+        let mut slots = Vec::new();
+        for c in &blocks {
+            assert!(primitive_block(&b, 2, c, false, &mut slots).len() <= 32 << 20);
+        }
+
+        let header = PbfHeader {
+            meta: false,
+            bbox: None,
+            repl_seq: 0,
+            repl_ts: 0,
+            repl_url: String::new(),
+        };
+        let sink = PbfSink::new(&dir, header).unwrap();
+        sink.add(&b, &[], &[], &rows).unwrap();
+        let out = dir.join("rels.osm.pbf");
+        assert_eq!(sink.finish(&out).unwrap(), [0, 0, 8000]);
+        let mut n = 0;
+        osmpbf::ElementReader::from_path(&out)
+            .unwrap()
+            .for_each(|e| {
+                if let osmpbf::Element::Relation(r) = e {
+                    assert_eq!(r.members().count(), 500);
+                    n += 1;
+                }
+            })
+            .unwrap();
+        assert_eq!(n, 8000);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+}
+
