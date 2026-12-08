@@ -960,7 +960,7 @@ impl<V: Value> Tree<V> {
         if !changed {
             return Ok(vec![(n.keys[0], *c)]);
         }
-        self.rebalance(level - 1, gen, &mut items, w, released)?;
+        self.rebalance(level - 1, gen, &mut items, r, w, released)?;
         released.push(c.ext);
         let (keys, kids): (Vec<u128>, Vec<Child>) = items.into_iter().unzip();
         self.write_nodes(level, gen, &keys, &[], &kids, w)
@@ -968,12 +968,13 @@ impl<V: Value> Tree<V> {
 
     /// Merge every node of this commit that came out smaller than a quarter
     /// of the target with a neighbour, so that deletions do not leave a
-    /// trail of near-empty nodes.
+    /// trail of near-empty nodes. `r` is the range of the parent's keys.
     fn rebalance(
         &self,
         level: u8,
         gen: u64,
         items: &mut Vec<(u128, Child)>,
+        r: KeyRange,
         w: &mut dyn NodeWriter,
         released: &mut Vec<Extent>,
     ) -> Result<()> {
@@ -987,8 +988,16 @@ impl<V: Value> Tree<V> {
             }
             let (a, b) = if i + 1 < items.len() { (i, i + 1) } else { (i - 1, i) };
             let (mut keys, mut vals, mut kids) = (Vec::new(), Vec::new(), Vec::new());
-            for (_, c) in &items[a..=b] {
-                let n = self.node_unchecked(c, level)?;
+            for k in a..=b {
+                // A neighbour this commit did not visit is checked here:
+                // found by fuzzing, a damaged one with keys out of order
+                // made the merged node's keys go down.
+                let within = KeyRange {
+                    lo: if k == 0 { r.lo } else { items[k].0 },
+                    hi: items.get(k + 1).map_or(r.hi, |x| Some(x.0)),
+                };
+                let c = &items[k].1;
+                let n = self.node(c, level, within)?;
                 keys.extend_from_slice(&n.keys);
                 vals.extend_from_slice(&n.vals);
                 kids.extend_from_slice(&n.kids);
@@ -1638,6 +1647,29 @@ mod tests {
         t.commit(2, &mut mem).unwrap();
         mem.flush();
         assert_eq!(t.range(0, u128::MAX).unwrap(), vec![(15, Tile::ROOT)]);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Found by fuzzing: a commit that merged a small new node with a
+    /// neighbour it had not visited took the neighbour's keys unchecked. A
+    /// damaged neighbour with keys below its range made the merged keys go
+    /// down, and encoding them overflowed. The neighbour is now checked.
+    #[test]
+    fn damaged_neighbours_are_not_merged() {
+        let dir = std::env::temp_dir().join(format!("mosaic-tree-merge-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut raw = Raw { src: Arc::new(Source::create(&dir.join("t")).unwrap()), at: 8192 };
+        let leaf = |keys: Vec<u128>| Node::<Tile> { level: 0, gen: 1, vals: vec![Tile::ROOT; keys.len()], keys, kids: vec![] };
+        let a = raw.put(&leaf(vec![10, 11, 12]));
+        // Should hold keys from 100 on.
+        let b = raw.put(&leaf(vec![5, 6]));
+        let root = raw.put(&Node::<Tile> { level: 1, gen: 1, keys: vec![0, 100], vals: vec![], kids: vec![a, b] });
+        let mut t: Tree<Tile> = Tree::open(envelope::K_IDMAP_NODE, raw.src.clone(), root.ext, 2).unwrap();
+        t.remove(11).unwrap();
+        let mut mem = Mem { src: raw.src.clone(), end: 1 << 20, live: HashMap::new(), held: Vec::new() };
+        mem.live.extend([(a.ext.off, 0), (b.ext.off, 0), (root.ext.off, 0)]);
+        let err = t.commit(2, &mut mem).unwrap_err().to_string();
+        assert!(err.contains("outside the range"), "{err}");
         std::fs::remove_dir_all(&dir).ok();
     }
 }

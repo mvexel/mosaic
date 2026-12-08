@@ -69,7 +69,9 @@ mosaic sim-relations planet.osm.pbf
 | `scripts/extract-test.sh` | Extracts at three sizes, compared with `osmium extract` |
 | `scripts/fetch-diffs.sh` | Download replication diffs |
 | `scripts/week-test.sh` | Apply a week of diffs and compare with `osmium apply-changes` |
-| `scripts/crash-test.sh` | Kill an update inside every write and check the file |
+| `scripts/crash-test.sh` | Kill an update inside every write, with a reader open, and check the file |
+| `scripts/disk-full.sh` | Run apply and build out of disk space and check the file |
+| `scripts/fuzz.sh` | Run the fuzz targets in `fuzz/` (nightly and cargo-fuzz) |
 | `scripts/bench.sh` | Run commands in shuffled rounds; wall, CPU, memory |
 | `scripts/bench-read-write.sh` | Read and write benchmarks against osmium and osmpbf |
 | `scripts/evidence.sh` | Every measurement of the report, in stages |
@@ -88,3 +90,8 @@ cargo test
 
 `apply_tests.rs` grows a file from nothing with random diffs and compares it
 with an in-memory model after every commit.
+
+`fuzz/` holds cargo-fuzz targets for each decoder: blocks, tree nodes,
+envelopes, superblocks, free space, osmChange, PBF, and whole files.
+`scripts/fuzz.sh 900` runs each for 15 minutes. Inputs that made a target
+fail are kept in `fuzz/regressions`, and each fix has a test.
