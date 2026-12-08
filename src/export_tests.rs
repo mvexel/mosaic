@@ -352,8 +352,7 @@ fn export_zlib(store: &Store, out: &Path, threads: usize, zlib: Option<u32>) -> 
         .build()
         .unwrap();
     pool.install(|| {
-        let sink =
-            PbfSink::new(out.parent().unwrap(), PbfHeader::of(&store.sb))?.compression(zlib);
+        let sink = PbfSink::new(out.parent().unwrap(), PbfHeader::of(&store.sb))?.compression(zlib);
         export(store, &sink)?;
         sink.finish(out)
     })
@@ -361,7 +360,11 @@ fn export_zlib(store: &Store, out: &Path, threads: usize, zlib: Option<u32>) -> 
 }
 
 fn header(path: &Path) -> osmpbf::HeaderBlock {
-    let blob = BlobReader::from_path(path).unwrap().next().unwrap().unwrap();
+    let blob = BlobReader::from_path(path)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap();
     match blob.decode().unwrap() {
         BlobDecode::OsmHeader(h) => *h,
         _ => panic!("the first blob is not the header"),
@@ -483,7 +486,10 @@ fn export_of_a_pinned_generation_ignores_later_commits() {
     reader.finish_read().unwrap();
     let (got, _) = read_pbf(&out);
     let got: BTreeMap<(u8, i64), Change> = got.into_iter().map(|c| ((c.kind, c.id), c)).collect();
-    assert!(got == want, "the export does not hold the generation it opened");
+    assert!(
+        got == want,
+        "the export does not hold the generation it opened"
+    );
     std::fs::remove_dir_all(&dir).ok();
 }
 

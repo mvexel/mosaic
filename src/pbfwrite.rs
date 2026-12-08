@@ -14,10 +14,8 @@ use crate::util::{in_order, Window};
 use anyhow::{Context, Result};
 use flate2::write::ZlibEncoder;
 use flate2::Compression;
-
 use std::collections::HashMap;
 use std::fs::File;
-use rayon::prelude::*;
 use std::io::{BufWriter, Write};
 use std::path::Path;
 use std::sync::Mutex;
@@ -134,13 +132,7 @@ impl PbfHeader {
 
 /// One PrimitiveBlock holding the given rows of one element type. `slots`
 /// is scratch space for the string table.
-fn primitive_block(
-    b: &Batch,
-    kind: u8,
-    rows: &[u32],
-    meta: bool,
-    slots: &mut Vec<u32>,
-) -> Vec<u8> {
+fn primitive_block(b: &Batch, kind: u8, rows: &[u32], meta: bool, slots: &mut Vec<u32>) -> Vec<u8> {
     let mut st = Table::new(slots, b);
     let mut group = Vec::new();
     match kind {
@@ -416,18 +408,19 @@ fn encode_group(spill: &Spill, g: &Group, meta: bool, zlib: Option<u32>) -> Resu
     keyed.sort_unstable();
     keyed.dedup_by_key(|k| k.0);
     let rows: Vec<u32> = keyed.into_iter().map(|k| k.1).collect();
-    // The blocks of a large group are encoded in parallel too, so one
-    // dense range of IDs does not hold the rest back.
-    let blobs = block_rows(&b, kind, &rows)
-        .par_iter()
-        .map_init(Vec::new, |slots, c| {
-            blob("OSMData", &primitive_block(&b, kind, c, meta, slots), zlib)
-        })
-        .collect::<Result<Vec<Vec<u8>>>>()?;
+    // One thread encodes the whole group. A thread that waited inside a
+    // group for work it shares with others would take up other groups
+    // meanwhile, and the group it waits on would hold up the writer.
+    let mut bytes = Vec::new();
+    let mut slots = Vec::new();
+    for c in block_rows(&b, kind, &rows) {
+        let raw = primitive_block(&b, kind, c, meta, &mut slots);
+        bytes.extend_from_slice(&blob("OSMData", &raw, zlib)?);
+    }
     Ok(Encoded {
         kind: kind as usize,
         count: rows.len() as u64,
-        bytes: blobs.concat(),
+        bytes,
     })
 }
 
@@ -455,7 +448,7 @@ const SPILL_BUDGET: usize = 256 << 20;
 /// A buffer is spilled when it grows past this.
 const SPILL_LIMIT: usize = 128 << 10;
 /// Scratch bytes of the groups under way in the final pass.
-const WRITE_WINDOW: u64 = 32 << 20;
+const WRITE_WINDOW: u64 = 128 << 20;
 
 impl PbfSink {
     pub fn new(tmp: &Path, header: PbfHeader) -> Result<PbfSink> {
@@ -582,7 +575,9 @@ impl PbfSink {
         workers.flush_all(&spill)?;
         // The buffers keep their capacity after a flush.
         drop(workers);
-        let rows = rows.into_inner().map_err(|_| anyhow::anyhow!("sink lock"))?;
+        let rows = rows
+            .into_inner()
+            .map_err(|_| anyhow::anyhow!("sink lock"))?;
         let (_, parts) = spill.take_index()?;
         let mut groups: Vec<Group> = Vec::new();
         let mut in_last = 0;
@@ -600,17 +595,24 @@ impl PbfSink {
             }
             in_last += rows.get(key).copied().unwrap_or(0);
         }
-        f.write_all(&header_blob(&header, zlib)?).context("write header")?;
+        f.write_all(&header_blob(&header, zlib)?)
+            .context("write header")?;
         let mut counts = [0u64; 3];
         // A group weighs its scratch bytes. What it holds while it is
-        // encoded is some 30 times that.
+        // encoded is some 15 times that.
         in_order(
             &groups,
             Window {
                 active: WRITE_WINDOW,
                 waiting: 2 * WRITE_WINDOW,
             },
-            |g| g.chunks.iter().flat_map(|c| c.iter()).map(|c| c.1 as u64).sum(),
+            |g| {
+                g.chunks
+                    .iter()
+                    .flat_map(|c| c.iter())
+                    .map(|c| c.1 as u64)
+                    .sum()
+            },
             |g| encode_group(&spill, g, header.meta, zlib),
             |e| {
                 let e = e?;
@@ -740,4 +742,3 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 }
-
