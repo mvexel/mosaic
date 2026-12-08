@@ -91,7 +91,7 @@ impl<'a> Rd<'a> {
     }
 
     pub fn take(&mut self, n: usize) -> &'a [u8] {
-        if self.p + n <= self.b.len() {
+        if n <= self.b.len() - self.p {
             let s = &self.b[self.p..self.p + n];
             self.p += n;
             s

@@ -114,12 +114,24 @@ impl Value for Extent {
         put_u(b, self.len as u64);
     }
     fn get(rd: &mut Rd, prev: &Self) -> Self {
-        let off = ((prev.off / UNIT) as i64 + rd.get_i()) as u64 * UNIT;
-        Extent {
-            off,
-            len: rd.get_u() as u32,
+        let Some(off) = unit_offset((prev.off / UNIT) as i64, rd.get_i()) else {
+            rd.err = true;
+            return Extent::default();
+        };
+        let len = rd.get_u();
+        if len > u32::MAX as u64 {
+            rd.err = true;
         }
+        Extent { off, len: len as u32 }
     }
+}
+
+/// The byte offset `units + delta` units into the file, if it is one.
+fn unit_offset(units: i64, delta: i64) -> Option<u64> {
+    units
+        .checked_add(delta)
+        .and_then(|u| u64::try_from(u).ok())
+        .and_then(|u| u.checked_mul(UNIT))
 }
 
 /// A key with no value, for trees that are sets.
@@ -167,7 +179,7 @@ impl Value for Tile {
         }
         let t = if z <= ZMAX {
             let (px, py) = if prev.is_spatial() { (prev.x() as i64, prev.y() as i64) } else { (0, 0) };
-            let (x, y) = (px + rd.get_i(), py + rd.get_i());
+            let (x, y) = (px.wrapping_add(rd.get_i()), py.wrapping_add(rd.get_i()));
             if !(0..1 << z).contains(&x) || !(0..1 << z).contains(&y) {
                 rd.err = true;
                 return Tile::ABSENT;
@@ -248,6 +260,29 @@ pub struct Child {
     pub count: u64,
 }
 
+/// The keys a node may hold: from `lo` to below `hi` (no bound if None).
+/// Child `j` of an inner node gets the range from its key (the parent's
+/// `lo` for the first child) to the next child's key. Checking it on every
+/// step down makes the nodes a tree: a node that two pointers share would
+/// lie in two ranges that do not meet, so a damaged file cannot make a walk
+/// visit one subtree again and again.
+#[derive(Clone, Copy, Debug)]
+pub struct KeyRange {
+    lo: u128,
+    hi: Option<u128>,
+}
+
+impl KeyRange {
+    pub const ALL: KeyRange = KeyRange { lo: 0, hi: None };
+
+    fn holds(&self, keys: &[u128]) -> bool {
+        match (keys.first(), keys.last()) {
+            (Some(&f), Some(&l)) => f >= self.lo && self.hi.is_none_or(|h| l < h),
+            _ => true,
+        }
+    }
+}
+
 #[derive(Debug)]
 struct Node<V> {
     level: u8,
@@ -262,7 +297,15 @@ impl<V: Value> Node<V> {
         if self.level == 0 {
             self.keys.len() as u64
         } else {
-            self.kids.iter().map(|c| c.count).sum()
+            self.kids.iter().fold(0u64, |a, c| a.saturating_add(c.count))
+        }
+    }
+
+    /// The range of child `j`'s keys, in a node whose keys lie in `r`.
+    fn child_range(&self, j: usize, r: KeyRange) -> KeyRange {
+        KeyRange {
+            lo: if j == 0 { r.lo } else { self.keys[j] },
+            hi: self.keys.get(j + 1).copied().or(r.hi),
         }
     }
 
@@ -326,14 +369,17 @@ impl<V: Value> Node<V> {
             kids.reserve(n);
             let mut p = 0i64;
             for _ in 0..n {
-                p += rd.get_i();
-                if p < 0 {
-                    bail!("tree node: bad child offset");
+                let d = rd.get_i();
+                let off = unit_offset(p, d).context("tree node: bad child offset")?;
+                p += d;
+                let len = rd.get_u();
+                if len > u32::MAX as u64 {
+                    bail!("tree node: bad child length");
                 }
                 kids.push(Child {
                     ext: Extent {
-                        off: p as u64 * UNIT,
-                        len: rd.get_u() as u32,
+                        off,
+                        len: len as u32,
                     },
                     gen: rd.get_u(),
                     count: rd.get_u(),
@@ -354,6 +400,26 @@ impl<V: Value> Node<V> {
             kids,
         })
     }
+}
+
+/// Decode `b` as a node of each kind of value, and step into each child,
+/// for the fuzz targets.
+#[cfg(fuzzing)]
+pub fn fuzz_node(b: &[u8]) {
+    fn one<V: Value>(b: &[u8]) {
+        if let Ok(n) = Node::<V>::decode(b) {
+            let _ = n.count();
+            let mut r = KeyRange::ALL;
+            for j in 0..n.kids.len() {
+                r = n.child_range(j, r);
+                let _ = r.holds(&n.keys);
+            }
+            let _ = Node::<V>::decode(&n.encode());
+        }
+    }
+    one::<Extent>(b);
+    one::<Tile>(b);
+    one::<()>(b);
 }
 
 /// Where a commit writes nodes and where it gives back the ones it
@@ -446,11 +512,8 @@ impl<V: Value> Tree<V> {
             return Ok(n.clone());
         }
         let b = self.src.bytes(e)?;
-        let raw = envelope::unwrap(self.kind, &b)
+        let raw = envelope::unwrap_max(self.kind, &b, MAX_NODE)
             .with_context(|| format!("tree node of {} bytes at {}", e.len, e.off))?;
-        if raw.len() > MAX_NODE {
-            bail!("tree node at {}: {} bytes", e.off, raw.len());
-        }
         let node = Arc::new(
             Node::decode(&raw).with_context(|| format!("tree node at {}", e.off))?,
         );
@@ -466,8 +529,20 @@ impl<V: Value> Tree<V> {
     }
 
     /// The node a pointer names, checked to be the one that was written
-    /// there: same generation, same level.
-    fn node(&self, c: &Child, level: u8) -> Result<Arc<Node<V>>> {
+    /// there: same generation, same level, keys within `within`.
+    fn node(&self, c: &Child, level: u8, within: KeyRange) -> Result<Arc<Node<V>>> {
+        let n = self.node_unchecked(c, level)?;
+        if !within.holds(&n.keys) {
+            bail!(
+                "{}: node at {} holds keys outside the range its parent gives it",
+                envelope::kind_name(self.kind),
+                c.ext.off
+            );
+        }
+        Ok(n)
+    }
+
+    fn node_unchecked(&self, c: &Child, level: u8) -> Result<Arc<Node<V>>> {
         if c.gen != 0 {
             if let Some(n) = self.lock_fresh()?.get(&c.ext.off) {
                 if n.gen == c.gen {
@@ -504,13 +579,15 @@ impl<V: Value> Tree<V> {
             return Ok(None);
         };
         let mut level = self.height - 1;
+        let mut r = KeyRange::ALL;
         loop {
-            let n = self.node(&c, level)?;
+            let n = self.node(&c, level, r)?;
             if level == 0 {
                 return Ok(n.keys.binary_search(&key).ok().map(|i| n.vals[i]));
             }
             let i = n.keys.partition_point(|&k| k <= key).saturating_sub(1);
             c = n.kids[i];
+            r = n.child_range(i, r);
             level -= 1;
         }
     }
@@ -536,7 +613,7 @@ impl<V: Value> Tree<V> {
     pub fn remove(&mut self, key: u128) -> Result<Option<V>> {
         let prev = self.get(key)?;
         if prev.is_some() {
-            self.len -= 1;
+            self.len = self.len.saturating_sub(1);
             self.overlay.insert(key, None);
         }
         Ok(prev)
@@ -547,12 +624,13 @@ impl<V: Value> Tree<V> {
         &self,
         c: &Child,
         level: u8,
+        r: KeyRange,
         lo: u128,
         hi: u128,
         limit: usize,
         out: &mut Vec<(u128, V)>,
     ) -> Result<()> {
-        let n = self.node(c, level)?;
+        let n = self.node(c, level, r)?;
         if level == 0 {
             let mut i = n.keys.partition_point(|&k| k < lo);
             while i < n.keys.len() && n.keys[i] < hi && out.len() < limit {
@@ -566,7 +644,7 @@ impl<V: Value> Tree<V> {
             if n.keys[j] >= hi || out.len() >= limit {
                 break;
             }
-            self.committed_range(&n.kids[j], level - 1, lo, hi, limit, out)?;
+            self.committed_range(&n.kids[j], level - 1, n.child_range(j, r), lo, hi, limit, out)?;
         }
         Ok(())
     }
@@ -582,7 +660,7 @@ impl<V: Value> Tree<V> {
         let hidden = if self.root.is_some() { edits.clone().count() } else { 0 };
         let mut base = Vec::new();
         if let Some(r) = self.root {
-            self.committed_range(&r, self.height - 1, lo, hi, limit.saturating_add(hidden), &mut base)?;
+            self.committed_range(&r, self.height - 1, KeyRange::ALL, lo, hi, limit.saturating_add(hidden), &mut base)?;
         }
         let mut out = Vec::with_capacity(base.len().min(limit));
         let mut a = base.into_iter().peekable();
@@ -618,7 +696,7 @@ impl<V: Value> Tree<V> {
     pub fn floor(&self, key: u128) -> Result<Option<(u128, V)>> {
         let committed = |k: u128| -> Result<Option<(u128, V)>> {
             match self.root {
-                Some(r) => self.floor_in(&r, self.height - 1, k),
+                Some(r) => self.floor_in(&r, self.height - 1, KeyRange::ALL, k),
                 None => Ok(None),
             }
         };
@@ -644,8 +722,8 @@ impl<V: Value> Tree<V> {
         Ok(c)
     }
 
-    fn floor_in(&self, c: &Child, level: u8, k: u128) -> Result<Option<(u128, V)>> {
-        let n = self.node(c, level)?;
+    fn floor_in(&self, c: &Child, level: u8, r: KeyRange, k: u128) -> Result<Option<(u128, V)>> {
+        let n = self.node(c, level, r)?;
         let i = n.keys.partition_point(|&x| x <= k);
         if level == 0 {
             return Ok(i.checked_sub(1).map(|i| (n.keys[i], n.vals[i])));
@@ -655,7 +733,7 @@ impl<V: Value> Tree<V> {
         // nothing at or below `k`, in the one before. Keys below the first
         // child's key are in the first child.
         for j in (0..i.max(1)).rev() {
-            if let Some(r) = self.floor_in(&n.kids[j], level - 1, k)? {
+            if let Some(r) = self.floor_in(&n.kids[j], level - 1, n.child_range(j, r), k)? {
                 return Ok(Some(r));
             }
         }
@@ -669,7 +747,7 @@ impl<V: Value> Tree<V> {
         }
         let committed = |k: u128| -> Result<Option<(u128, V)>> {
             match self.root {
-                Some(r) => self.ceil_in(&r, self.height - 1, k),
+                Some(r) => self.ceil_in(&r, self.height - 1, KeyRange::ALL, k),
                 None => Ok(None),
             }
         };
@@ -694,8 +772,8 @@ impl<V: Value> Tree<V> {
     }
 
     /// The least committed key at or above `k`.
-    fn ceil_in(&self, c: &Child, level: u8, k: u128) -> Result<Option<(u128, V)>> {
-        let n = self.node(c, level)?;
+    fn ceil_in(&self, c: &Child, level: u8, r: KeyRange, k: u128) -> Result<Option<(u128, V)>> {
+        let n = self.node(c, level, r)?;
         if level == 0 {
             let i = n.keys.partition_point(|&x| x < k);
             return Ok(n.keys.get(i).map(|&key| (key, n.vals[i])));
@@ -704,7 +782,7 @@ impl<V: Value> Tree<V> {
         // are all above `k`: the first of them that holds anything.
         let i = n.keys.partition_point(|&x| x <= k).max(1) - 1;
         for j in i..n.kids.len() {
-            if let Some(r) = self.ceil_in(&n.kids[j], level - 1, k)? {
+            if let Some(r) = self.ceil_in(&n.kids[j], level - 1, n.child_range(j, r), k)? {
                 return Ok(Some(r));
             }
         }
@@ -726,17 +804,17 @@ impl<V: Value> Tree<V> {
     pub fn node_extents(&self) -> Result<Vec<Extent>> {
         let mut out = Vec::new();
         if let Some(r) = self.root {
-            self.walk_nodes(&r, self.height - 1, &mut out)?;
+            self.walk_nodes(&r, self.height - 1, KeyRange::ALL, &mut out)?;
         }
         Ok(out)
     }
 
-    fn walk_nodes(&self, c: &Child, level: u8, out: &mut Vec<Extent>) -> Result<()> {
+    fn walk_nodes(&self, c: &Child, level: u8, r: KeyRange, out: &mut Vec<Extent>) -> Result<()> {
         out.push(c.ext);
         if level > 0 {
-            let n = self.node(c, level)?;
-            for k in &n.kids {
-                self.walk_nodes(k, level - 1, out)?;
+            let n = self.node(c, level, r)?;
+            for (j, k) in n.kids.iter().enumerate() {
+                self.walk_nodes(k, level - 1, n.child_range(j, r), out)?;
             }
         }
         Ok(())
@@ -818,12 +896,13 @@ impl<V: Value> Tree<V> {
         &self,
         c: &Child,
         level: u8,
+        r: KeyRange,
         edits: &[(u128, Option<V>)],
         gen: u64,
         w: &mut dyn NodeWriter,
         released: &mut Vec<Extent>,
     ) -> Result<Vec<(u128, Child)>> {
-        let n = self.node(c, level)?;
+        let n = self.node(c, level, r)?;
         if level == 0 {
             let mut keys = Vec::with_capacity(n.keys.len() + edits.len());
             let mut vals = Vec::with_capacity(n.keys.len() + edits.len());
@@ -851,8 +930,9 @@ impl<V: Value> Tree<V> {
                 }
                 j += 1;
             }
-            if !changed {
-                return Ok(vec![(n.keys[0], *c)]);
+            // A leaf without keys (only a damaged file has one) is dropped.
+            if let (false, Some(&k)) = (changed, n.keys.first()) {
+                return Ok(vec![(k, *c)]);
             }
             released.push(c.ext);
             return self.write_nodes(0, gen, &keys, &vals, &[], w);
@@ -870,7 +950,7 @@ impl<V: Value> Tree<V> {
                 items.push((n.keys[i], n.kids[i]));
                 continue;
             }
-            let sub = self.apply(&n.kids[i], level - 1, &edits[j..end], gen, w, released)?;
+            let sub = self.apply(&n.kids[i], level - 1, n.child_range(i, r), &edits[j..end], gen, w, released)?;
             if sub.len() != 1 || sub[0].1 != n.kids[i] {
                 changed = true;
             }
@@ -908,7 +988,7 @@ impl<V: Value> Tree<V> {
             let (a, b) = if i + 1 < items.len() { (i, i + 1) } else { (i - 1, i) };
             let (mut keys, mut vals, mut kids) = (Vec::new(), Vec::new(), Vec::new());
             for (_, c) in &items[a..=b] {
-                let n = self.node(c, level)?;
+                let n = self.node_unchecked(c, level)?;
                 keys.extend_from_slice(&n.keys);
                 vals.extend_from_slice(&n.vals);
                 kids.extend_from_slice(&n.kids);
@@ -939,7 +1019,7 @@ impl<V: Value> Tree<V> {
             }
             Some(r) => {
                 let level = self.height - 1;
-                (self.apply(&r, level, &edits, gen, w, &mut released)?, level)
+                (self.apply(&r, level, KeyRange::ALL, &edits, gen, w, &mut released)?, level)
             }
         };
         while items.len() > 1 {
@@ -950,7 +1030,7 @@ impl<V: Value> Tree<V> {
         let mut root = items.pop().map(|i| i.1);
         // A root with one child is replaced by the child.
         while let (Some(r), true) = (root, level > 0) {
-            let n = self.node(&r, level)?;
+            let n = self.node_unchecked(&r, level)?;
             if n.kids.len() != 1 {
                 break;
             }
@@ -1496,6 +1576,68 @@ mod tests {
             let all: Vec<(u128, Tile)> = model.iter().map(|(k, v)| (*k, *v)).collect();
             assert_eq!(t.range(0, u128::MAX).unwrap(), all);
         }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Nodes written as envelopes, one after another, from byte 8192.
+    struct Raw {
+        src: Arc<Source>,
+        at: u64,
+    }
+
+    impl Raw {
+        fn put<V: Value>(&mut self, n: &Node<V>) -> Child {
+            let b = envelope::wrap(envelope::K_IDMAP_NODE, &n.encode());
+            self.src.write_at(&b, self.at).unwrap();
+            let ext = Extent { off: self.at, len: b.len() as u32 };
+            self.at += (b.len() as u64).div_ceil(UNIT) * UNIT;
+            Child { ext, gen: n.gen, count: n.count() }
+        }
+    }
+
+    /// Found by review: a damaged file whose inner nodes point twice at
+    /// the node below them made a walk of the tree visit the leaf 2^30
+    /// times, and the list of extents grow without end. A node that two
+    /// pointers share lies in two key ranges that do not meet, and the
+    /// range is checked on each step down.
+    #[test]
+    fn shared_subtrees_are_errors() {
+        let dir = std::env::temp_dir().join(format!("mosaic-tree-dag-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut raw = Raw { src: Arc::new(Source::create(&dir.join("t")).unwrap()), at: 8192 };
+        let leaf = Node::<Tile> { level: 0, gen: 1, keys: vec![5], vals: vec![Tile::ROOT], kids: vec![] };
+        let mut below = raw.put(&leaf);
+        for level in 1..=30u8 {
+            let n = Node::<Tile> { level, gen: 1, keys: vec![0, 10], vals: vec![], kids: vec![below, below] };
+            below = raw.put(&n);
+        }
+        let t: Tree<Tile> = Tree::open(envelope::K_IDMAP_NODE, raw.src.clone(), below.ext, 31).unwrap();
+        let err = t.node_extents().unwrap_err().to_string();
+        assert!(err.contains("outside the range"), "{err}");
+        assert!(t.range(0, u128::MAX).is_err());
+        assert!(t.floor(7).is_err() && t.get(5).is_err());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Found by review: an update that inserted and removed a key under a
+    /// leaf without keys (only a damaged file has one) panicked on the
+    /// leaf's first key. The leaf is dropped instead.
+    #[test]
+    fn empty_leaf_takes_an_update() {
+        let dir = std::env::temp_dir().join(format!("mosaic-tree-empty-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut raw = Raw { src: Arc::new(Source::create(&dir.join("t")).unwrap()), at: 8192 };
+        let empty = raw.put(&Node::<Tile> { level: 0, gen: 1, keys: vec![], vals: vec![], kids: vec![] });
+        let full = raw.put(&Node::<Tile> { level: 0, gen: 1, keys: vec![15], vals: vec![Tile::ROOT], kids: vec![] });
+        let root = raw.put(&Node::<Tile> { level: 1, gen: 1, keys: vec![0, 10], vals: vec![], kids: vec![empty, full] });
+        let mut t: Tree<Tile> = Tree::open(envelope::K_IDMAP_NODE, raw.src.clone(), root.ext, 2).unwrap();
+        t.insert(3, Tile::ROOT).unwrap();
+        t.remove(3).unwrap();
+        let mut mem = Mem { src: raw.src.clone(), end: 1 << 20, live: HashMap::new(), held: Vec::new() };
+        mem.live.extend([(empty.ext.off, 0), (full.ext.off, 0), (root.ext.off, 0)]);
+        t.commit(2, &mut mem).unwrap();
+        mem.flush();
+        assert_eq!(t.range(0, u128::MAX).unwrap(), vec![(15, Tile::ROOT)]);
         std::fs::remove_dir_all(&dir).ok();
     }
 }

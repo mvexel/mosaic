@@ -21,6 +21,10 @@ quick-xml = "0.37"
 xxhash-rust = { version = "0.8", features = ["xxh3"] }
 libc = "0.2"
 
+# The fuzz targets (fuzz/) build these sources with `--cfg fuzzing`.
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(fuzzing)"] }
+
 [profile.release]
 opt-level = 3
 debug = 1

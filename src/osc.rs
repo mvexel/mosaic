@@ -1,14 +1,16 @@
 //! osmChange (.osc, .osc.gz) reading and writing.
 
 use anyhow::{bail, Context, Result};
-use flate2::read::GzDecoder;
+use flate2::read::MultiGzDecoder;
 use quick_xml::events::{BytesStart, Event};
 use quick_xml::Reader;
+use std::cell::Cell;
 use std::collections::hash_map::Entry;
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
+use std::rc::Rc;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Change {
@@ -158,9 +160,13 @@ fn element(kind: u8, delete: bool, e: &BytesStart) -> Result<Change> {
         }
         Ok(())
     })?;
+    crate::store::check_id(c.id)?;
     if kind == 0 {
         match (lon, lat) {
             (Some(x), Some(y)) => {
+                if !(-1_800_000_000..=1_800_000_000).contains(&x) || !(-900_000_000..=900_000_000).contains(&y) {
+                    bail!("node {}: coordinate out of range", c.id);
+                }
                 c.lon = x;
                 c.lat = y;
             }
@@ -171,24 +177,94 @@ fn element(kind: u8, delete: bool, e: &BytesStart) -> Result<Change> {
     Ok(c)
 }
 
+/// Most bytes a compressed change file may inflate to per stored byte,
+/// beyond `GZ_SLACK`. Diffs of OpenStreetMap inflate about 11 times, 16
+/// at most; a gzip bomb inflates a thousand times, and every element it
+/// holds would be kept in memory.
+pub const GZ_RATIO: u64 = 100;
+pub const GZ_SLACK: u64 = 64 << 20;
+/// Longest single XML event (a start tag with its attributes, a text
+/// run): the parser holds one event in memory at a time.
+pub const MAX_EVENT: u64 = 16 << 20;
+
+/// A reader that refuses to give more than `total` bytes, or more than
+/// `event` bytes since the counter in `since` was last reset.
+struct Guard<R> {
+    inner: R,
+    left: u64,
+    event: u64,
+    since: Rc<Cell<u64>>,
+}
+
+impl<R: BufRead> std::io::Read for Guard<R> {
+    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        let b = self.fill_buf()?;
+        let n = b.len().min(out.len());
+        out[..n].copy_from_slice(&b[..n]);
+        self.consume(n);
+        Ok(n)
+    }
+}
+
+impl<R: BufRead> BufRead for Guard<R> {
+    fn fill_buf(&mut self) -> std::io::Result<&[u8]> {
+        if self.since.get() > self.event {
+            return Err(std::io::Error::other(format!(
+                "an XML element or text longer than {} bytes",
+                self.event
+            )));
+        }
+        let b = self.inner.fill_buf()?;
+        if !b.is_empty() && self.left == 0 {
+            return Err(std::io::Error::other(
+                "the file inflates to far more than a change file does",
+            ));
+        }
+        // Give no more than the event may still take, plus one byte, so
+        // that a long event is found however large the inner buffer is.
+        let room = (self.event - self.since.get()).saturating_add(1);
+        let n = (b.len() as u64).min(self.left).min(room) as usize;
+        Ok(&b[..n])
+    }
+
+    fn consume(&mut self, n: usize) {
+        self.left -= n as u64;
+        self.since.set(self.since.get() + n as u64);
+        self.inner.consume(n);
+    }
+}
+
 /// Parse an osmChange file, gzip-compressed if the name ends in `.gz`.
 /// Changes are returned in file order.
 pub fn read(path: &Path) -> Result<Vec<Change>> {
     let f = File::open(path).with_context(|| format!("open {}", path.display()))?;
-    let inner: Box<dyn BufRead> = if path.extension().is_some_and(|e| e == "gz") {
-        Box::new(BufReader::with_capacity(1 << 16, GzDecoder::new(f)))
+    let len = f.metadata().with_context(|| format!("stat {}", path.display()))?.len();
+    let r = if path.extension().is_some_and(|e| e == "gz") {
+        let total = len.saturating_mul(GZ_RATIO).saturating_add(GZ_SLACK);
+        read_from(BufReader::with_capacity(1 << 16, MultiGzDecoder::new(f)), total, MAX_EVENT)
     } else {
-        Box::new(BufReader::with_capacity(1 << 16, f))
+        read_from(BufReader::with_capacity(1 << 16, f), u64::MAX, MAX_EVENT)
     };
-    let mut rd = Reader::from_reader(inner);
+    r.with_context(|| format!("parse {}", path.display()))
+}
+
+/// Parse osmChange XML of at most `total` bytes, none of its events longer
+/// than `event` bytes.
+pub fn read_from(inner: impl BufRead, total: u64, event: u64) -> Result<Vec<Change>> {
+    let since = Rc::new(Cell::new(0));
+    let mut rd = Reader::from_reader(Guard {
+        inner,
+        left: total,
+        event,
+        since: since.clone(),
+    });
     let mut buf = Vec::new();
     let mut out = Vec::new();
     let mut delete = false;
     let mut cur: Option<Change> = None;
     loop {
-        let ev = rd
-            .read_event_into(&mut buf)
-            .with_context(|| format!("parse {}", path.display()))?;
+        since.set(0);
+        let ev = rd.read_event_into(&mut buf)?;
         let (e, empty) = match &ev {
             Event::Start(e) => (e, false),
             Event::Empty(e) => (e, true),
@@ -241,7 +317,9 @@ pub fn read(path: &Path) -> Result<Vec<Change>> {
                 if let Some(c) = cur.as_mut() {
                     attrs(e, |key, val| {
                         if key == b"ref" {
-                            c.refs.push(val.parse().context("nd ref")?);
+                            let id = val.parse().context("nd ref")?;
+                            crate::store::check_id(id)?;
+                            c.refs.push(id);
                         }
                         Ok(())
                     })?;
@@ -266,6 +344,7 @@ pub fn read(path: &Path) -> Result<Vec<Change>> {
                         }
                         Ok(())
                     })?;
+                    crate::store::check_id(id)?;
                     c.members.push((ty, id, role));
                 }
             }
@@ -469,6 +548,86 @@ mod tests {
         assert_eq!(back[1].refs, changes[1].refs);
         assert!(back[2].delete);
         assert_eq!(back[2].members, changes[2].members);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+}
+
+#[cfg(test)]
+mod hostile {
+    use super::*;
+    use std::io::Cursor;
+
+    fn parse(xml: &str) -> Result<Vec<Change>> {
+        read_from(Cursor::new(xml.as_bytes()), u64::MAX, MAX_EVENT)
+    }
+
+    fn gz(b: &[u8]) -> Vec<u8> {
+        let mut e = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        e.write_all(b).unwrap();
+        e.finish().unwrap()
+    }
+
+    /// Found by review: negative IDs, and coordinates past the poles
+    /// or the antimeridian, were taken in, and made rows that the block
+    /// decoder now refuses. They are errors here.
+    #[test]
+    fn bad_ids_and_coordinates_are_errors() {
+        let ok = r#"<osmChange><create><node id="1" lon="180" lat="-90"/></create></osmChange>"#;
+        assert_eq!(parse(ok).unwrap()[0].lon, 1_800_000_000);
+        for (xml, want) in [
+            (r#"<create><node id="1" lon="180.0000001" lat="0"/></create>"#, "out of range"),
+            (r#"<create><node id="1" lon="0" lat="90.5"/></create>"#, "out of range"),
+            (r#"<create><node id="-1" lon="0" lat="0"/></create>"#, "negative IDs"),
+            (r#"<delete><way id="-3"/></delete>"#, "negative IDs"),
+            (r#"<create><way id="3"><nd ref="-1"/></way></create>"#, "negative IDs"),
+            (r#"<create><relation id="3"><member type="way" ref="-2" role=""/></relation></create>"#, "negative IDs"),
+            (r#"<create><node id="4611686018427387904" lon="0" lat="0"/></create>"#, "2^62"),
+            (r#"<create><relation id="3"><member type="area" ref="1" role=""/></relation></create>"#, "member type"),
+        ] {
+            let e = format!("{:#}", parse(&format!("<osmChange>{xml}</osmChange>")).unwrap_err());
+            assert!(e.contains(want), "{xml}: {e}");
+        }
+    }
+
+    /// Found by review: a gzip bomb was inflated in full, with every element
+    /// in it kept in memory, and one endless attribute was held whole. Now
+    /// the inflated size is bounded by the compressed size, and so is the
+    /// length of one XML event.
+    #[test]
+    fn bombs_are_errors() {
+        let mut xml = String::from("<osmChange><delete>");
+        for i in 1..=200_000 {
+            xml.push_str(&format!("<node id=\"{i}\"/>"));
+        }
+        xml.push_str("</delete></osmChange>");
+        let packed = gz(xml.as_bytes());
+        let ratio = xml.len() / packed.len();
+        assert!(ratio > 5, "ratio {ratio}");
+        let open = |total| read_from(BufReader::new(MultiGzDecoder::new(&packed[..])), total, MAX_EVENT);
+        assert_eq!(open(xml.len() as u64).unwrap().len(), 200_000);
+        let e = format!("{:#}", open(packed.len() as u64 * 3).unwrap_err());
+        assert!(e.contains("inflates to far more"), "{e}");
+
+        let user = "x".repeat(100_000);
+        let long = format!(r#"<osmChange><create><node id="1" lon="0" lat="0" user="{user}"/></create></osmChange>"#);
+        assert!(read_from(Cursor::new(long.as_bytes()), u64::MAX, 200_000).is_ok());
+        let e = format!("{:#}", read_from(Cursor::new(long.as_bytes()), u64::MAX, 50_000).unwrap_err());
+        assert!(e.contains("longer than 50000"), "{e}");
+    }
+
+    /// A gzip file of several members is read to its end, as `gzip -d`
+    /// reads it. Before, the reader stopped after the first member and
+    /// dropped the rest of the changes without an error.
+    #[test]
+    fn every_gzip_member_is_read() {
+        let a = r#"<osmChange><create><node id="1" lon="1" lat="1"/></create>"#;
+        let b = r#"<modify><node id="2" lon="2" lat="2"/></modify></osmChange>"#;
+        let dir = std::env::temp_dir().join(format!("mosaic-osc-members-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("t.osc.gz");
+        std::fs::write(&p, [gz(a.as_bytes()), gz(b.as_bytes())].concat()).unwrap();
+        let ids: Vec<i64> = read(&p).unwrap().iter().map(|c| c.id).collect();
+        assert_eq!(ids, [1, 2]);
         std::fs::remove_dir_all(&dir).ok();
     }
 }

@@ -864,7 +864,9 @@ impl<'a> Applier<'a> {
     /// Re-encode the changed blocks, splitting the ones that grew too large,
     /// and write them to free space.
     fn flush(&mut self) -> Result<()> {
-        let bound = self.store.sb.target_weight as u64;
+        // A damaged superblock may name a bound of 0 (found by fuzzing:
+        // a division by zero). Every feature then has a block of its own.
+        let bound = (self.store.sb.target_weight as u64).max(1);
         let dirty: Vec<(Tile, EditBlock)> = std::mem::take(&mut self.blocks)
             .into_iter()
             .filter(|(_, b)| b.dirty)

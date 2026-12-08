@@ -36,7 +36,7 @@
 
 use anyhow::{bail, Context, Result};
 use std::fs::{File, OpenOptions};
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{fence, AtomicU64, Ordering};
@@ -232,6 +232,9 @@ fn nonce() -> u64 {
 /// Where the lock file of a data file may be: next to it, else in
 /// `MOSAIC_LOCK_DIR`.
 fn candidates(path: &Path, key: (u64, u64)) -> Vec<PathBuf> {
+    // Next to the file itself, not next to a symbolic link to it: every
+    // process must find the same lock file, whichever name it opened.
+    let path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     let mut name = path.file_name().map(|n| n.to_os_string()).unwrap_or_default();
     name.push(".lock");
     let mut v = vec![path.with_file_name(name)];
@@ -239,6 +242,59 @@ fn candidates(path: &Path, key: (u64, u64)) -> Vec<PathBuf> {
         v.push(PathBuf::from(d).join(format!("mosaic-{:x}-{:x}.lock", key.0, key.1)));
     }
     v
+}
+
+/// The first lock file that can be opened for writing. A place where the
+/// file cannot be written (a read-only directory or file system) is
+/// passed over. Any other failure is an error, and so is a symbolic link:
+/// following one in a shared directory would let another user choose which
+/// file is written.
+fn open_lock_file(path: &Path, key: (u64, u64)) -> Result<Option<(File, PathBuf)>> {
+    for p in candidates(path, key) {
+        let r = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&p);
+        match r {
+            Ok(f) => return Ok(Some((f, p))),
+            Err(e) if matches!(e.raw_os_error(), Some(libc::EACCES | libc::EPERM | libc::EROFS | libc::ENOENT)) => {}
+            Err(e) if e.raw_os_error() == Some(libc::ELOOP) => {
+                bail!("lock file {} is a symbolic link; remove it", p.display())
+            }
+            Err(e) => return Err(e).with_context(|| format!("lock file {}", p.display())),
+        }
+    }
+    Ok(None)
+}
+
+/// Refuse a file that is not a lock file of this version: something else
+/// that happens to have the name must not be overwritten. An empty file, or
+/// one of zeros, is a lock file being created. A file of the lock file's
+/// size whose header is damaged is a lock file too, and is rewritten.
+fn check_lock_file(file: &File, p: &Path) -> Result<()> {
+    use std::os::unix::fs::FileExt;
+    let md = file.metadata().with_context(|| format!("lock file {}", p.display()))?;
+    if !md.is_file() {
+        bail!("lock file {} is not a regular file", p.display());
+    }
+    let mut h = [0u8; 16];
+    let n = file.read_at(&mut h, 0).with_context(|| format!("lock file {}", p.display()))?;
+    let h = &h[..n];
+    let zero = h.iter().all(|&b| b == 0);
+    let ours = h.len() >= 12 && &h[..8] == MAGIC;
+    if ours && u32::from_le_bytes([h[8], h[9], h[10], h[11]]) != 1 {
+        bail!(
+            "lock file {} is of another version; a newer mosaic may be using the file",
+            p.display()
+        );
+    }
+    if !zero && !ours && md.len() != SIZE as u64 {
+        bail!("{} is not a Mosaic lock file; not overwriting it", p.display());
+    }
+    Ok(())
 }
 
 /// The lock file of the data file `data` (open at `path`), or None if none
@@ -250,11 +306,10 @@ fn shared(path: &Path, data: &File) -> Result<Option<Arc<Shared>>> {
     if let Some(s) = reg.iter().find(|s| s.key == key) {
         return Ok(Some(s.clone()));
     }
-    let Some(file) = candidates(path, key).into_iter().find_map(|p| {
-        OpenOptions::new().read(true).write(true).create(true).truncate(false).open(p).ok()
-    }) else {
+    let Some((file, lock_path)) = open_lock_file(path, key)? else {
         return Ok(None);
     };
+    check_lock_file(&file, &lock_path)?;
     if file.metadata()?.len() < SIZE as u64 {
         file.set_len(SIZE as u64).context("lock file: size")?;
     }
@@ -364,8 +419,8 @@ impl Writer {
     /// generation from before them.
     pub fn retire_below(&self, gen: u64) -> Result<u64> {
         Ok(match self.oldest_reader()? {
-            Some(r) => (r + 1).min(gen + 1),
-            None => gen + 1,
+            Some(r) => r.saturating_add(1).min(gen.saturating_add(1)),
+            None => gen.saturating_add(1),
         })
     }
 }

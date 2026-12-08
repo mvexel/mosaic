@@ -83,6 +83,33 @@ const BLOCK_VERSION: u8 = 2;
 /// Byte offset of the address in a block.
 const ADDR_AT: usize = 1;
 
+const LON_MAX: i64 = 1_800_000_000;
+const LAT_MAX: i64 = 900_000_000;
+
+/// A coordinate that is neither within `±max` nor the mark of a vertex
+/// whose node is not in the file. Code after the decoder relies on the
+/// range (tile arithmetic, element weights), so a block that breaks it is
+/// an error.
+#[inline]
+fn bad_coord(v: i64, max: i64) -> bool {
+    v.unsigned_abs() > max as u64 && v != crate::tile::NO_COORD as i64
+}
+
+/// An element ID or reference outside 0..2^62. Found by fuzzing: such IDs
+/// made the differences the encoder writes overflow.
+#[inline]
+fn bad_id(v: i64) -> bool {
+    v as u64 > crate::store::MAX_ID as u64
+}
+
+/// Whether a vertex has the mark of a missing node in one column but not
+/// in the other. Found by fuzzing: such a vertex made the tile of a way
+/// overflow.
+fn unpaired(lons: &[i32], lats: &[i32]) -> bool {
+    use crate::tile::NO_COORD;
+    lons.iter().zip(lats).any(|(&x, &y)| (x == NO_COORD) != (y == NO_COORD))
+}
+
 fn sum32(b: &[u8]) -> u32 {
     xxh3_64(b) as u32
 }
@@ -151,7 +178,7 @@ pub struct Encoder {
     pub frame_bytes: [u64; NFRAMES],
     pub frame_raw: [u64; NFRAMES],
     /// Store every frame as it is, for tests that damage frame contents.
-    #[cfg(test)]
+    #[cfg(any(test, fuzzing))]
     pub stored_frames: bool,
     /// Write the metadata frames. Off for a file without metadata
     /// (`INCOMPAT_NO_METADATA`): the frames are absent and user names are
@@ -173,7 +200,7 @@ impl Encoder {
             nu: Vec::new(),
             frame_bytes: [0; NFRAMES],
             frame_raw: [0; NFRAMES],
-            #[cfg(test)]
+            #[cfg(any(test, fuzzing))]
             stored_frames: false,
             meta: true,
         })
@@ -186,9 +213,9 @@ impl Encoder {
         let raw_len = self.raw.len();
         let start = self.payload.len();
         let mut stored = true;
-        #[cfg(test)]
+        #[cfg(any(test, fuzzing))]
         let compress = raw_len >= 64 && !self.stored_frames;
-        #[cfg(not(test))]
+        #[cfg(not(any(test, fuzzing)))]
         let compress = raw_len >= 64;
         if compress {
             let bound = zstd::zstd_safe::compress_bound(raw_len);
@@ -600,7 +627,7 @@ pub struct Decoder {
     /// Stored bytes of the frames inflated since the last header.
     inflated: u64,
     /// Accept bad checksums, for tests that damage frame contents.
-    #[cfg(test)]
+    #[cfg(any(test, fuzzing))]
     pub skip_sums: bool,
 }
 
@@ -621,8 +648,8 @@ impl Decoder {
             local: Vec::new(),
             lens: Vec::new(),
             inflated: 0,
-            #[cfg(test)]
-            skip_sums: false,
+            #[cfg(any(test, fuzzing))]
+            skip_sums: cfg!(fuzzing),
         })
     }
 
@@ -652,6 +679,11 @@ impl Decoder {
             if id >= NFRAMES || raw_len > (1 << 31) || frames[id].present {
                 bail!("block header: bad frame");
             }
+            // No zstd frame inflates to more than this; a larger length
+            // would only make a reader allocate for nothing.
+            if comp_len != 0 && raw_len > comp_len.saturating_mul(crate::envelope::ZSTD_MAX_RATIO) {
+                bail!("block header: frame {id} of {comp_len} bytes declares {raw_len} inflated");
+            }
             frames[id] = FrameRef {
                 off: 0,
                 raw_len,
@@ -669,9 +701,9 @@ impl Decoder {
         if rd.err {
             bail!("block header truncated");
         }
-        #[cfg(test)]
+        #[cfg(any(test, fuzzing))]
         let skip = self.skip_sums;
-        #[cfg(not(test))]
+        #[cfg(not(any(test, fuzzing)))]
         let skip = false;
         if !skip && u32::from_le_bytes(sum) != sum32(&data[..end]) {
             bail!("block header checksum mismatch");
@@ -760,9 +792,9 @@ impl Decoder {
             .checked_add(stored_len)
             .context("block frame out of bounds")?;
         let src = data.get(f.off..end).context("block frame out of bounds")?;
-        #[cfg(test)]
+        #[cfg(any(test, fuzzing))]
         let skip = self.skip_sums;
-        #[cfg(not(test))]
+        #[cfg(not(any(test, fuzzing)))]
         let skip = false;
         if !skip && sum32(src) != f.sum {
             bail!("block frame {} ({}): checksum mismatch", id, FRAME_NAMES[id]);
@@ -770,17 +802,8 @@ impl Decoder {
         if f.comp_len == 0 {
             buf.extend_from_slice(src);
         } else {
-            buf.resize(f.raw_len, 0);
-            let n = self
-                .dctx
-                .decompress_to_buffer(src, &mut buf[..])
-                .context("zstd decompress")?;
-            if n != f.raw_len {
-                bail!(
-                    "block frame {id}: inflated {n} bytes, header says {}",
-                    f.raw_len
-                );
-            }
+            crate::envelope::inflate_to(&mut self.dctx, src, f.raw_len, buf)
+                .with_context(|| format!("block frame {id} ({})", FRAME_NAMES[id]))?;
         }
         Ok(())
     }
@@ -852,24 +875,34 @@ impl Decoder {
             let base = dst.n_id.len();
             dst.n_id.reserve(n);
             let mut p = 0i64;
+            let mut bad = false;
             for _ in 0..n {
-                p += rd.get_i();
+                p = p.wrapping_add(rd.get_i());
+                bad |= bad_id(p);
                 dst.n_id.push(p);
+            }
+            if bad {
+                bail!("node frame: ID out of range");
             }
             dst.n_lon.reserve(n);
             p = 0;
             for _ in 0..n {
-                p += rd.get_i();
+                p = p.wrapping_add(rd.get_i());
+                bad |= bad_coord(p, LON_MAX);
                 dst.n_lon.push(p as i32);
             }
             dst.n_lat.reserve(n);
             p = 0;
             for _ in 0..n {
-                p += rd.get_i();
+                p = p.wrapping_add(rd.get_i());
+                bad |= bad_coord(p, LAT_MAX);
                 dst.n_lat.push(p as i32);
             }
             if rd.err {
                 bail!("node frame truncated");
+            }
+            if bad || unpaired(&dst.n_lon[base..], &dst.n_lat[base..]) {
+                bail!("node frame: coordinate out of range");
             }
             self.bufs[f_core] = buf;
             dst.n_meta.resize(base + n, Meta::default());
@@ -911,9 +944,14 @@ impl Decoder {
             let base = dst.w_id.len();
             dst.w_id.reserve(n);
             let mut p = 0i64;
+            let mut bad = false;
             for _ in 0..n {
-                p += rd.get_i();
+                p = p.wrapping_add(rd.get_i());
+                bad |= bad_id(p);
                 dst.w_id.push(p);
+            }
+            if bad {
+                bail!("way frame: ID out of range");
             }
             dst.w_ref.reserve(n);
             let ref_base = dst.wr_id.len();
@@ -921,6 +959,9 @@ impl Decoder {
             for _ in 0..n {
                 let v = rd.get_u();
                 let len = v >> 1;
+                if len >> 31 != 0 {
+                    bail!("way frame: bad ref counts");
+                }
                 // The closed flag is kept in the top bit until refs are read.
                 dst.w_ref.push(Span {
                     start: total as u32,
@@ -940,12 +981,21 @@ impl Decoder {
                 bail!("way frame: bad ref counts");
             }
             self.bufs[F_W] = buf;
+            // Refs that are not read come out as zeros, as many as the
+            // header says the refs frame holds. When that is far more than
+            // its stored bytes, the frame is inflated to prove it, so that
+            // a damaged header does not make the zeros cost gigabytes.
+            let f = frames[F_W_REFS];
+            if mask & M_REFS == 0 && f.comp_len != 0 && nrefs > f.comp_len.saturating_mul(64) + (1 << 16) {
+                self.inflate(data, f, F_W_REFS)?;
+            }
             if mask & M_REFS != 0 {
                 self.inflate(data, frames[F_W_REFS], F_W_REFS)?;
                 let buf = std::mem::take(&mut self.bufs[F_W_REFS]);
                 let mut rd = Rd::new(&buf);
                 dst.wr_id.reserve(nrefs);
                 let mut p = 0i64;
+                let mut bad = false;
                 for i in base..base + n {
                     let s = dst.w_ref[i];
                     let closed = s.len >> 31 != 0;
@@ -953,7 +1003,8 @@ impl Decoder {
                     let stored = len - (closed && len > 0) as usize;
                     let first = dst.wr_id.len();
                     for _ in 0..stored {
-                        p += rd.get_i();
+                        p = p.wrapping_add(rd.get_i());
+                        bad |= bad_id(p);
                         dst.wr_id.push(p);
                     }
                     if closed && len > 0 {
@@ -964,6 +1015,9 @@ impl Decoder {
                 if rd.err {
                     bail!("way refs truncated");
                 }
+                if bad {
+                    bail!("way refs: ID out of range");
+                }
                 self.bufs[F_W_REFS] = buf;
             } else {
                 dst.wr_id.resize(ref_base + nrefs, 0);
@@ -973,11 +1027,12 @@ impl Decoder {
                 self.inflate(data, frames[F_W_GEOM], F_W_GEOM)?;
                 let buf = std::mem::take(&mut self.bufs[F_W_GEOM]);
                 let mut rd = Rd::new(&buf);
+                let mut bad = false;
                 for col in 0..2 {
-                    let dstc = if col == 0 {
-                        &mut dst.wr_lon
+                    let (dstc, max) = if col == 0 {
+                        (&mut dst.wr_lon, LON_MAX)
                     } else {
-                        &mut dst.wr_lat
+                        (&mut dst.wr_lat, LAT_MAX)
                     };
                     dstc.reserve(nrefs);
                     let mut p = 0i64;
@@ -988,7 +1043,8 @@ impl Decoder {
                         let stored = len - (closed && len > 0) as usize;
                         let first = dstc.len();
                         for _ in 0..stored {
-                            p += rd.get_i();
+                            p = p.wrapping_add(rd.get_i());
+                            bad |= bad_coord(p, max);
                             dstc.push(p as i32);
                         }
                         if closed && len > 0 {
@@ -996,6 +1052,9 @@ impl Decoder {
                             dstc.push(f);
                         }
                     }
+                }
+                if bad || unpaired(&dst.wr_lon[ref_base..], &dst.wr_lat[ref_base..]) {
+                    bail!("way coords: coordinate out of range");
                 }
                 if rd.err {
                     bail!("way coords truncated");
@@ -1046,9 +1105,14 @@ impl Decoder {
             }
             let base = dst.r_id.len();
             let mut p = 0i64;
+            let mut bad = false;
             for _ in 0..n {
-                p += rd.get_i();
+                p = p.wrapping_add(rd.get_i());
+                bad |= bad_id(p);
                 dst.r_id.push(p);
+            }
+            if bad {
+                bail!("relation frame: ID out of range");
             }
             let mem_base = dst.m_ref.len();
             let mut total = mem_base as u64;
@@ -1058,7 +1122,7 @@ impl Decoder {
                     start: total as u32,
                     len: len as u32,
                 });
-                total += len;
+                total = total.saturating_add(len);
             }
             let nmem = (total as usize).wrapping_sub(mem_base);
             if rd.err || nmem > buf.len() || total > u32::MAX as u64 {
@@ -1072,9 +1136,14 @@ impl Decoder {
             }
             dst.m_type.extend_from_slice(types);
             p = 0;
+            let mut bad = false;
             for _ in 0..nmem {
-                p += rd.get_i();
+                p = p.wrapping_add(rd.get_i());
+                bad |= bad_id(p);
                 dst.m_ref.push(p);
+            }
+            if bad {
+                bail!("relation frame: member ID out of range");
             }
             for _ in 0..nmem {
                 let l = rd.get_u();
@@ -1115,27 +1184,37 @@ impl Decoder {
                         start: total as u32,
                         len: len as u32,
                     };
-                    total += len;
+                    total = total.saturating_add(len);
                 }
                 let nv = (total - gstart as u64) as usize;
                 if rd.err || nv > buf.len() || total > u32::MAX as u64 {
                     bail!("relation geometry: bad vertex counts");
                 }
+                let mut bad = false;
                 dst.g_lon.reserve(nv);
                 let mut p = 0i64;
                 for _ in 0..nv {
-                    p += rd.get_i();
+                    p = p.wrapping_add(rd.get_i());
+                    bad |= bad_coord(p, LON_MAX);
                     dst.g_lon.push(p as i32);
                 }
                 dst.g_lat.reserve(nv);
                 p = 0;
                 for _ in 0..nv {
-                    p += rd.get_i();
+                    p = p.wrapping_add(rd.get_i());
+                    bad |= bad_coord(p, LAT_MAX);
                     dst.g_lat.push(p as i32);
                 }
+                if bad || unpaired(&dst.g_lon[gstart as usize..], &dst.g_lat[gstart as usize..]) {
+                    bail!("relation geometry: coordinate out of range");
+                }
                 for s in &mut dst.r_ring[base..] {
+                    // Each word is at least a byte: a length past what is
+                    // left of the frame is damage, and is not read out as
+                    // zeros, which for every relation would cost the square
+                    // of the frame's size.
                     let len = rd.get_u() as usize;
-                    if len > buf.len() {
+                    if len > rd.remaining() {
                         bail!("relation geometry: bad ring length");
                     }
                     *s = Span {
@@ -1199,7 +1278,7 @@ fn decode_tags(
             start: total as u32,
             len: len as u32,
         };
-        total += len;
+        total = total.saturating_add(len);
     }
     let n = (total - start) as usize;
     if rd.err || n > buf.len() || total > u32::MAX as u64 {
@@ -1235,23 +1314,23 @@ fn decode_meta(buf: &[u8], metas: &mut [Meta], local: &[u32]) -> Result<()> {
     }
     let mut p = 0i64;
     for m in metas.iter_mut() {
-        p += rd.get_i();
+        p = p.wrapping_add(rd.get_i());
         m.ts = p as u32;
     }
     p = 0;
     for m in metas.iter_mut() {
-        p += rd.get_i();
+        p = p.wrapping_add(rd.get_i());
         m.cs = p as u32;
     }
     p = 0;
     for m in metas.iter_mut() {
-        p += rd.get_i();
+        p = p.wrapping_add(rd.get_i());
         m.uid = p as u32;
     }
     p = 0;
     let nlocal = local.len() as i64;
     for m in metas.iter_mut() {
-        p += rd.get_i();
+        p = p.wrapping_add(rd.get_i());
         if p < 0 || p >= nlocal {
             bail!("meta frame: bad user id");
         }
@@ -1563,6 +1642,153 @@ mod tests {
         dec.decode(&out, M_ALL, &mut d).unwrap();
         assert_eq!(d.way_refs(2)[1999], 1_001_999);
         assert_eq!(d.way_lats(1)[1999], 400_000_000 + 1000 * 1999);
+    }
+
+    /// Inputs the fuzz target `block` failed on (fuzz/regressions/block).
+    /// Each decodes to rows that the code after the decoder can use, or is
+    /// an error.
+    #[test]
+    fn fuzz_regressions() {
+        use crate::tile::NO_COORD;
+        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/fuzz/regressions/block");
+        let mut dec = Decoder::new().unwrap();
+        dec.skip_sums = true;
+        let ok = |x: i32, y: i32| {
+            (x == NO_COORD && y == NO_COORD) || (x.unsigned_abs() <= 1_800_000_000 && y.unsigned_abs() <= 900_000_000)
+        };
+        for f in std::fs::read_dir(dir).unwrap() {
+            let p = f.unwrap().path();
+            let data = std::fs::read(&p).unwrap();
+            for mask in [M_ALL, M_NT | M_NU | M_TAGS, M_W | M_GEOM, M_W, M_W | M_REFS, M_R | M_GEOM | M_TAGS] {
+                let mut b = Batch::new();
+                if dec.decode(&data, mask, &mut b).is_err() {
+                    continue;
+                }
+                let all = |l: &[i32], a: &[i32]| l.iter().zip(a).all(|(&x, &y)| ok(x, y));
+                assert!(all(&b.n_lon, &b.n_lat) && all(&b.wr_lon, &b.wr_lat) && all(&b.g_lon, &b.g_lat), "{p:?}");
+                let mut ids = b.n_id.iter().chain(&b.w_id).chain(&b.r_id).chain(&b.wr_id).chain(&b.m_ref);
+                assert!(ids.all(|&i| (0..=crate::store::MAX_ID).contains(&i)), "{p:?}");
+                for r in 0..b.w_id.len() as u32 {
+                    b.way_home(r);
+                }
+                for r in 0..b.r_id.len() as u32 {
+                    b.rel_home(r);
+                }
+                // Encoded again, as an update does, the rows decode.
+                let rows = |n: usize| (0..n as u32).collect::<Vec<u32>>();
+                let mut out = Vec::new();
+                Encoder::new(1)
+                    .unwrap()
+                    .encode(&b, &rows(b.n_id.len()), &rows(b.w_id.len()), &rows(b.r_id.len()), &mut out)
+                    .unwrap();
+                dec.decode(&out, M_ALL, &mut Batch::new()).unwrap();
+            }
+        }
+    }
+
+    /// A block of the given frames with good checksums: (frame, stored
+    /// bytes, raw_len, compressed).
+    fn raw_block(frames: &[(usize, Vec<u8>, usize, bool)]) -> Vec<u8> {
+        let mut out = vec![BLOCK_VERSION];
+        out.extend_from_slice(&0u64.to_le_bytes());
+        put_u(&mut out, frames.len() as u64);
+        for (id, b, raw_len, packed) in frames {
+            out.push(*id as u8);
+            put_u(&mut out, *raw_len as u64);
+            put_u(&mut out, if *packed { b.len() as u64 } else { 0 });
+            out.extend_from_slice(&sum32(b).to_le_bytes());
+        }
+        let h = sum32(&out);
+        out.extend_from_slice(&h.to_le_bytes());
+        for (_, b, _, _) in frames {
+            out.extend_from_slice(b);
+        }
+        out
+    }
+
+    fn stored(id: usize, vals: &[i64]) -> (usize, Vec<u8>, usize, bool) {
+        let mut b = Vec::new();
+        for &v in vals {
+            put_u(&mut b, v as u64);
+        }
+        let n = b.len();
+        (id, b, n, false)
+    }
+
+    /// Found by review: a ring length was checked against the size of the
+    /// whole frame, not what was left of it, and the words past the end
+    /// were read as zeros, for every relation: the square of the frame's
+    /// size. Now such a length is an error.
+    #[test]
+    fn ring_lengths_past_the_frame_are_errors() {
+        let n = 3000;
+        // Relations 1..=n without members; ids as deltas of one.
+        let mut rel = vec![n];
+        rel.extend(std::iter::repeat_n(2, n as usize)); // zigzag(1)
+        rel.extend(std::iter::repeat_n(0, n as usize));
+        let geom: Vec<i64> = std::iter::repeat_n(n * 2, n as usize).collect();
+        let b = raw_block(&[stored(F_R, &rel), stored(F_R_GEOM, &geom)]);
+        let mut dec = Decoder::new().unwrap();
+        let mut d = Batch::new();
+        let t0 = std::time::Instant::now();
+        let err = dec.decode(&b, M_R | M_GEOM, &mut d).unwrap_err().to_string();
+        assert!(err.contains("ring length"), "{err}");
+        assert!(d.ring.len() < 10 * n as usize && t0.elapsed().as_secs() < 2);
+    }
+
+    /// Coordinates outside ±180° and ±90° are errors, except the mark of
+    /// a vertex whose node is not in the file: the code after the decoder
+    /// computes tiles and weights from them.
+    #[test]
+    fn coordinates_out_of_range_are_errors() {
+        let mut dec = Decoder::new().unwrap();
+        let z = |v: i64| crate::varint::zigzag(v) as i64;
+        for (lon, lat, ok) in [
+            (1_800_000_000, -900_000_000, true),
+            (1_800_000_001, 0, false),
+            (0, 900_000_001, false),
+            (i32::MIN as i64, i32::MIN as i64, true),
+            (i32::MAX as i64, 0, false),
+        ] {
+            let b = raw_block(&[stored(F_NU, &[1, z(7), z(lon), z(lat)])]);
+            let mut d = Batch::new();
+            assert_eq!(dec.decode(&b, M_ALL, &mut d).is_ok(), ok, "node at {lon} {lat}");
+            let w = raw_block(&[
+                stored(F_W, &[1, z(9), 2 << 1]),
+                stored(F_W_REFS, &[z(7), z(1)]),
+                stored(F_W_GEOM, &[0, z(lon), 0, z(lat)]),
+                stored(F_W_TAGS, &[0]),
+            ]);
+            let mut d = Batch::new();
+            assert_eq!(dec.decode(&w, M_ALL, &mut d).is_ok(), ok, "way at {lon} {lat}");
+        }
+    }
+
+    /// Found by review: a header could say a frame of a few bytes inflates
+    /// to 2 GiB, and a reader allocated that before inflating. A length
+    /// past what zstd can reach is an error; one below it is believed only
+    /// as far as the frame really inflates.
+    #[test]
+    fn inflated_lengths_are_not_trusted() {
+        let mut dec = Decoder::new().unwrap();
+        let packed = zstd::bulk::compress(&[7u8; 100], 3).unwrap();
+        let b = raw_block(&[(F_STR, packed.clone(), packed.len() * crate::envelope::ZSTD_MAX_RATIO + 1, true)]);
+        let mut boxes = Vec::new();
+        let err = format!("{:#}", dec.rel_boxes(&b, &mut boxes).unwrap_err());
+        assert!(err.contains("declares"), "{err}");
+        // Way refs that are not read come out as zeros, as many as the
+        // refs frame says it holds: here a billion, from 40 KiB.
+        let mut rng = crate::util::fuzz::Rng(0x5eed);
+        let noise: Vec<u8> = (0..40_000).map(|_| rng.next() as u8).collect();
+        let mut c = zstd::bulk::Compressor::new(1).unwrap();
+        c.set_parameter(zstd::stream::raw::CParameter::ContentSizeFlag(false)).unwrap();
+        let refs = c.compress(&noise).unwrap();
+        let b = raw_block(&[stored(F_W, &[1, 2, 1 << 31]), (F_W_REFS, refs, 1 << 30, true)]);
+        let mut d = Batch::new();
+        let t0 = std::time::Instant::now();
+        let err = format!("{:#}", dec.decode(&b, M_W, &mut d).unwrap_err());
+        assert!(err.contains("inflated to"), "{err}");
+        assert!(d.wr_id.capacity() < 1 << 20 && t0.elapsed().as_secs() < 2);
     }
 
     #[test]

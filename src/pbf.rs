@@ -9,6 +9,15 @@ use std::io::BufReader;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 
+/// Run `f` on the block at `off`, with a panic in it turned into an
+/// error. Found by fuzzing: the `osmpbf` crate panics on some damaged
+/// blocks, such as a relation member of a type it does not know, and a
+/// damaged input must not crash the program.
+fn guard<T>(off: u64, f: impl FnOnce() -> Result<T>) -> Result<T> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f))
+        .unwrap_or_else(|_| bail!("the PBF block at byte {off} is damaged"))
+}
+
 pub struct PbfIndex {
     pub path: PathBuf,
     /// Offsets of the data blobs, in file order.
@@ -102,7 +111,8 @@ impl PbfIndex {
         };
         // Highest element type present in a blob is monotone in a sorted file.
         let top = |i: usize| -> Result<u8> {
-            let (_, w, r) = kinds(&read_block(&idx.path, idx.blobs[i])?);
+            let off = idx.blobs[i];
+            let (_, w, r) = guard(off, || Ok(kinds(&read_block(&idx.path, off)?)))?;
             Ok(if r {
                 2
             } else if w {
@@ -160,7 +170,7 @@ impl PbfIndex {
             &self.blobs[range],
             window,
             |_| 1,
-            |&off| work(&read_block(&self.path, off)?),
+            |&off| guard(off, || work(&read_block(&self.path, off)?)),
             |r| consume(r?),
         )
     }
@@ -173,7 +183,60 @@ impl PbfIndex {
     ) -> Result<Vec<T>> {
         self.blobs[range]
             .par_iter()
-            .map(|&off| work(&read_block(&self.path, off)?))
+            .map(|&off| guard(off, || work(&read_block(&self.path, off)?)))
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn field(out: &mut Vec<u8>, key: u8, b: &[u8]) {
+        out.push(key);
+        crate::varint::put_u(out, b.len() as u64);
+        out.extend_from_slice(b);
+    }
+
+    /// Found by fuzzing (fuzz/regressions/pbf): the `osmpbf` crate panics
+    /// on a relation member of a type it does not know. Here such a file
+    /// is made by hand, one relation whose member has type 7; reading it is
+    /// an error, not a crash.
+    #[test]
+    fn unknown_member_type_is_an_error() {
+        let mut rel = vec![0x08, 0x02];
+        field(&mut rel, 0x42, &[0]);
+        field(&mut rel, 0x4a, &[2]);
+        field(&mut rel, 0x52, &[7]);
+        let mut group = Vec::new();
+        field(&mut group, 0x22, &rel);
+        let mut block = Vec::new();
+        field(&mut block, 0x0a, &[0x0a, 0x00]);
+        field(&mut block, 0x12, &group);
+        let mut blob = Vec::new();
+        field(&mut blob, 0x0a, &block);
+        let mut header = Vec::new();
+        field(&mut header, 0x0a, b"OSMData");
+        header.push(0x18);
+        crate::varint::put_u(&mut header, blob.len() as u64);
+        let mut file = (header.len() as u32).to_be_bytes().to_vec();
+        file.extend_from_slice(&header);
+        file.extend_from_slice(&blob);
+        let p = std::env::temp_dir().join(format!("mosaic-member-type-{}.osm.pbf", std::process::id()));
+        std::fs::write(&p, &file).unwrap();
+        let idx = PbfIndex::open(&p).unwrap();
+        let r = idx.unordered(idx.rel_range(), |b| {
+            for g in b.groups() {
+                for r in g.relations() {
+                    for m in r.members() {
+                        let _ = (m.member_id, m.role());
+                    }
+                }
+            }
+            Ok(())
+        });
+        let err = r.unwrap_err().to_string();
+        assert!(err.contains("damaged"), "{err}");
+        std::fs::remove_file(&p).ok();
     }
 }
