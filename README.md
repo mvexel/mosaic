@@ -28,8 +28,11 @@ mosaic build input.osm.pbf out.mosaic [--tmp DIR] [--block-weight N]
 # Write every element back to a sorted PBF.
 mosaic export out.mosaic back.osm.pbf
 
-# Extract a bounding box to a PBF (the rule of osmium's complete_ways).
+# Extract a box or a polygon to a PBF, with the strategies of osmium
+# extract: simple, complete_ways (the default) or smart, and smart's -S
+# options. A polygon is a .poly file or GeoJSON.
 mosaic extract out.mosaic box.osm.pbf --bbox -122.52,37.70,-122.35,37.83
+mosaic extract out.mosaic area.osm.pbf --polygon area.poly -s smart -S types=multipolygon,route
 
 # Apply osmChange files, one commit each.
 mosaic apply out.mosaic 001.osc.gz 002.osc.gz [--stats apply.tsv]

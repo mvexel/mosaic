@@ -13,6 +13,8 @@ mod block;
 mod build;
 mod envelope;
 mod extract;
+#[cfg(test)]
+mod extract_tests;
 mod lock;
 #[cfg(test)]
 mod lock_tests;
