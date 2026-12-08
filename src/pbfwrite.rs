@@ -623,6 +623,21 @@ impl PbfSink {
     }
 }
 
+/// Refuse to write the output over the file that is read: the output would
+/// replace it.
+pub fn check_output(input: &Path, output: &Path) -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    if let (Ok(a), Ok(b)) = (std::fs::metadata(input), std::fs::metadata(output)) {
+        if a.dev() == b.dev() && a.ino() == b.ino() {
+            anyhow::bail!(
+                "{} is the file being read; give another output",
+                output.display()
+            );
+        }
+    }
+    Ok(())
+}
+
 /// Copy a way without the coordinates of its nodes.
 fn copy_way(dst: &mut Batch, src: &Batch, row: u32, map: &mut Intern) {
     let r = row as usize;
@@ -660,6 +675,21 @@ fn copy_rel(dst: &mut Batch, src: &Batch, row: u32, map: &mut Intern) {
 mod tests {
     use super::*;
     use crate::batch::{Meta, MEMBER_NODE};
+
+    #[test]
+    fn the_output_may_not_be_the_input() {
+        let dir = std::env::temp_dir().join(format!("mosaic-pbfout-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let a = dir.join("a.mosaic");
+        std::fs::write(&a, b"x").unwrap();
+        std::fs::hard_link(&a, dir.join("b.osm.pbf")).unwrap();
+        assert!(check_output(&a, &a).is_err());
+        assert!(check_output(&a, &dir.join("./a.mosaic")).is_err());
+        assert!(check_output(&a, &dir.join("b.osm.pbf")).is_err());
+        assert!(check_output(&a, &dir.join("c.osm.pbf")).is_ok());
+        assert!(check_output(&a, Path::new("-")).is_ok());
+        std::fs::remove_dir_all(&dir).ok();
+    }
 
     /// 8000 relations of 500 members whose IDs jump far apart take more
     /// than the 32 MiB a PrimitiveBlock may hold. They must be cut into

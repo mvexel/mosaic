@@ -469,6 +469,7 @@ fn main() -> Result<()> {
             compression,
         } => {
             let zlib = parse_compression(&compression)?;
+            pbfwrite::check_output(&file, &output)?;
             let cpu0 = util::cpu_seconds();
             let t0 = Instant::now();
             let anon = util::AnonPeak::start();
