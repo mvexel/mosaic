@@ -720,10 +720,13 @@ fn build_partition(
 /// file that is not a Mosaic file (nor what an interrupted build leaves),
 /// or a file that is being read or written. `Store::create` checks readers
 /// and writers again when it replaces it.
-pub fn check_output(input: &Path, output: &Path) -> Result<()> {
+fn check_output(input: &Path, output: &Path) -> Result<()> {
     use std::os::unix::fs::{FileExt, MetadataExt};
     let Ok(out) = std::fs::metadata(output) else {
-        let dir = output.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+        let dir = output
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
         if !dir.is_dir() {
             bail!("{}: the directory {} does not exist", output.display(), dir.display());
         }
@@ -741,7 +744,8 @@ pub fn check_output(input: &Path, output: &Path) -> Result<()> {
     let n = f.read_at(&mut head, 0).unwrap_or(0);
     // A Mosaic file, a file of the prototype, or the zeros an interrupted
     // build leaves where the superblock goes.
-    if n > 0 && !(head.starts_with(b"MOSAIC") || &head == crate::store::MAGIC || head[..n].iter().all(|&b| b == 0)) {
+    let known = head.starts_with(b"MOSAIC") || &head == crate::store::MAGIC;
+    if n > 0 && !known && head[..n].iter().any(|&b| b != 0) {
         bail!(
             "{} exists and is not a Mosaic file; not replacing it (remove it first)",
             output.display()
