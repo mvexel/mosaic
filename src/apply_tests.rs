@@ -399,8 +399,8 @@ fn run_with(seed: u64, rounds: usize, ops: usize, weight: u32, meta: bool) {
         seen[1] += st.rels_patched;
         seen[2] += st.splits;
         seen[3] += st.skipped.iter().sum::<u64>();
-        seen[4] = seen[4].max(store.dangling.len() as u64);
-        seen[5] = seen[5].max(store.relrel.len() as u64);
+        seen[4] = seen[4].max(store.refs.len());
+        seen[5] = seen[5].max(store.idmaps.iter().map(|m| m.len()).sum::<u64>());
         parts[2] += st.opened_below;
         if round % 3 == 2 {
             drop(store);
@@ -474,7 +474,7 @@ fn run_with(seed: u64, rounds: usize, ops: usize, weight: u32, meta: bool) {
         seen[3] = seen[3].max(1);
     }
     assert!(seen.iter().all(|&v| v > 0), "paths not exercised: {seen:?}");
-    eprintln!("seed {seed}: patched ways, patched relations, splits, refused, max dangling, max relation pairs = {seen:?}; tiles with several blocks, most blocks of a tile, blocks opened below one = {parts:?}; {} elements, {blocks_max} blocks", model.el.len());
+    eprintln!("seed {seed}: patched ways, patched relations, splits, refused, most references, most ID map runs = {seen:?}; tiles with several blocks, most blocks of a tile, blocks opened below one = {parts:?}; {} elements, {blocks_max} blocks", model.el.len());
     if weight < 1000 {
         assert!(
             parts.iter().all(|&v| v > 0) && parts[1] > 2,

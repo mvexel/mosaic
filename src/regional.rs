@@ -124,7 +124,6 @@ fn present(store: &mut Store, ty: usize, ids: &mut Vec<i64>) -> Result<HashSet<i
             by_root.entry(root).or_default().push(id);
         }
     }
-    store.idmap_trim_cache();
     let groups: Vec<(Tile, Vec<i64>)> = by_root.into_iter().collect();
     let mask = [M_NT | M_NU, M_W, M_R][ty];
     let store = &*store;

@@ -1,5 +1,5 @@
-//! The envelope of every extent that is not an element block: tables, ID
-//! map pages and, later, tree nodes.
+//! The envelope of every extent that is not an element block or a journal
+//! segment: tree nodes and the free-space snapshot.
 //!
 //! ```text
 //! envelope = kind:u8  flags:u8  raw_len:varint  stored_len:varint
@@ -23,11 +23,12 @@ use xxhash_rust::xxh3::xxh3_64;
 
 /// A node of the directory tree.
 pub const K_DIR_NODE: u8 = 1;
-pub const K_IDMAP_TABLE: u8 = 3;
-pub const K_IDMAP_PAGE: u8 = 4;
-pub const K_FREE: u8 = 5;
-pub const K_RELREL: u8 = 6;
-pub const K_DANGLING: u8 = 7;
+/// A node of an ID map tree.
+pub const K_IDMAP_NODE: u8 = 2;
+/// A node of the reference tree.
+pub const K_REFS_NODE: u8 = 3;
+/// The free-space snapshot.
+pub const K_FREE: u8 = 4;
 
 const F_ZSTD: u8 = 1;
 /// Largest payload an envelope may declare, inflated. Tables of a planet
@@ -41,6 +42,19 @@ thread_local! {
     /// Envelopes are small and many; setting a compressor up costs more
     /// than deflating one of them.
     static ZSTD: RefCell<Option<zstd::bulk::Compressor<'static>>> = const { RefCell::new(None) };
+    /// The same for inflating: a tree lookup that misses the cache inflates
+    /// one node, and the context cost more than the node.
+    static UNZSTD: RefCell<Option<zstd::bulk::Decompressor<'static>>> = const { RefCell::new(None) };
+}
+
+fn inflate(payload: &[u8], raw_len: usize) -> std::io::Result<Vec<u8>> {
+    UNZSTD.with(|d| {
+        let mut d = d.borrow_mut();
+        if d.is_none() {
+            *d = Some(zstd::bulk::Decompressor::new()?);
+        }
+        d.as_mut().unwrap().decompress(payload, raw_len)
+    })
 }
 
 fn deflate(raw: &[u8]) -> Option<Vec<u8>> {
@@ -56,11 +70,9 @@ fn deflate(raw: &[u8]) -> Option<Vec<u8>> {
 pub fn kind_name(kind: u8) -> &'static str {
     match kind {
         K_DIR_NODE => "directory node",
-        K_IDMAP_TABLE => "ID map table",
-        K_IDMAP_PAGE => "ID map page",
+        K_IDMAP_NODE => "ID map node",
+        K_REFS_NODE => "reference node",
         K_FREE => "free-space snapshot",
-        K_RELREL => "relation table",
-        K_DANGLING => "dangling reference table",
         _ => "unknown",
     }
 }
@@ -127,7 +139,7 @@ pub fn unwrap(kind: u8, b: &[u8]) -> Result<Cow<'_, [u8]>> {
         }
         return Ok(Cow::Borrowed(payload));
     }
-    let raw = zstd::bulk::decompress(payload, raw_len).with_context(|| format!("{name}: inflate"))?;
+    let raw = inflate(payload, raw_len).with_context(|| format!("{name}: inflate"))?;
     if raw.len() != raw_len {
         bail!("{name}: inflated to {} bytes, not {raw_len}", raw.len());
     }

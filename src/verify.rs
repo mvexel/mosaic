@@ -3,18 +3,18 @@
 //! Everything the format stores more than once is compared with its source:
 //! the coordinates in ways with the node records, the member geometry in
 //! relations with the ways and nodes, the ring recipes with a fresh
-//! assembly, the ID maps and the two reference tables with the blocks, the
+//! assembly, the ID maps and the reference tree with the blocks, the
 //! placement of every element with the directory, the relation boxes with
 //! the member coordinates, and the free list with the extents in use.
 
 use crate::batch::{Batch, MEMBER_NODE, MEMBER_REL, MEMBER_WAY};
 use crate::block::{Decoder, M_ALL};
 use crate::rings;
-use crate::store::{Extent, Store, NODE, PAGE_BITS, REL, UNIT, WAY};
+use crate::store::{ref_key, ref_parts, Extent, Store, NODE, REL, UNIT, WAY};
 use crate::tile::{Tile, NO_COORD};
 use anyhow::Result;
 use rayon::prelude::*;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
 
 #[derive(Default, Debug)]
@@ -31,8 +31,8 @@ pub struct VerifyReport {
     /// Weight of the heaviest block, and whether it is a single element.
     pub heaviest: u64,
     pub heaviest_elements: u64,
-    pub dangling: u64,
-    pub relrel: u64,
+    /// Entries of the reference tree.
+    pub refs: u64,
     pub live_extents: u64,
     pub live_bytes: u64,
     pub free_bytes: u64,
@@ -235,18 +235,26 @@ pub fn verify(store: &Store) -> Result<VerifyReport> {
     let ids: [Vec<(i64, u32)>; 3] = [nodes.iter().map(|n| (n.0, n.3)).collect(), ways, rels];
     for (ty, list) in ids.iter().enumerate() {
         let name = ["node", "way", "relation"][ty];
-        list.par_chunk_by(|a, b| a.0 >> PAGE_BITS == b.0 >> PAGE_BITS)
+        let tree = &store.idmaps[ty];
+        if list.windows(2).any(|w| w[0].0 == w[1].0) {
+            err(&|| format!("a {name} is stored twice"));
+        }
+        list.par_chunks(1 << 16)
             .try_for_each(|chunk| -> Result<()> {
-                let pn = (chunk[0].0 >> PAGE_BITS) as u32;
-                let page = store.idmap_page(ty, pn)?;
-                for (i, &(id, bi)) in chunk.iter().enumerate() {
-                    if i > 0 && chunk[i - 1].0 == id {
-                        err(&|| format!("{name} {id} is stored twice"));
+                // The run holding the first ID, then every run that starts
+                // inside the chunk.
+                let (first, last) = (chunk[0].0 as u128, chunk[chunk.len() - 1].0 as u128);
+                let mut runs: Vec<(u128, Tile)> = tree.floor(first)?.into_iter().collect();
+                runs.extend(tree.range(first + 1, last + 1)?);
+                let mut r = 0;
+                for &(id, bi) in chunk {
+                    while r + 1 < runs.len() && runs[r + 1].0 <= id as u128 {
+                        r += 1;
                     }
                     let want = blocks[bi as usize].0;
-                    let got = match &page {
-                        Some(p) => p.get((id & ((1 << PAGE_BITS) - 1)) as u32),
-                        None => Tile::ABSENT,
+                    let got = match runs.get(r) {
+                        Some(&(k, t)) if k <= id as u128 => t,
+                        _ => Tile::ABSENT,
                     };
                     if got != want {
                         err(&|| {
@@ -265,7 +273,7 @@ pub fn verify(store: &Store) -> Result<VerifyReport> {
     #[derive(Default)]
     struct PassB {
         geoms: Vec<(i64, Vec<i32>, Vec<i32>)>,
-        dangling: Vec<(u8, i64, u8, i64)>,
+        refs: Vec<u128>,
         vertices: u64,
         missing: u64,
     }
@@ -295,7 +303,7 @@ pub fn verify(store: &Store) -> Result<VerifyReport> {
                         }
                         if have.is_none() {
                             out.missing += 1;
-                            out.dangling.push((NODE as u8, refs[i], WAY as u8, id));
+                            out.refs.push(ref_key(NODE, refs[i], WAY, id)?);
                         }
                     }
                     if member_ways.contains(&id) {
@@ -307,12 +315,12 @@ pub fn verify(store: &Store) -> Result<VerifyReport> {
         )
         .collect();
     let mut geoms: HashMap<i64, (Vec<i32>, Vec<i32>)> = HashMap::new();
-    let mut dangling: BTreeSet<(u8, i64, u8, i64)> = BTreeSet::new();
+    let mut refs: Vec<u128> = Vec::new();
     for p in parts {
         let p = p?;
         rep.way_vertices += p.vertices;
         rep.way_vertices_missing += p.missing;
-        dangling.extend(p.dangling);
+        refs.extend(p.refs);
         for (id, lons, lats) in p.geoms {
             geoms.insert(id, (lons, lats));
         }
@@ -320,8 +328,7 @@ pub fn verify(store: &Store) -> Result<VerifyReport> {
 
     #[derive(Default)]
     struct PassC {
-        dangling: Vec<(u8, i64, u8, i64)>,
-        relrel: Vec<(i64, i64)>,
+        refs: Vec<u128>,
         vertices: u64,
         bare: u64,
         rings: u64,
@@ -367,12 +374,10 @@ pub fn verify(store: &Store) -> Result<VerifyReport> {
                                 )
                             });
                         }
-                        if b.m_type[m] == MEMBER_REL {
-                            out.relrel.push((mid, id));
-                        } else if !b.member_has_geom(m) {
+                        if b.m_type[m] != MEMBER_REL && !b.member_has_geom(m) {
                             out.bare += 1;
-                            out.dangling.push((b.m_type[m], mid, REL as u8, id));
                         }
+                        out.refs.push(ref_key(b.m_type[m] as usize, mid, REL, id)?);
                     }
                     let want = if rings::is_area_relation(b, r) {
                         out.rings += 1;
@@ -388,30 +393,39 @@ pub fn verify(store: &Store) -> Result<VerifyReport> {
             },
         )
         .collect();
-    let mut relrel: BTreeSet<(i64, i64)> = BTreeSet::new();
     for p in parts {
         let p = p?;
         rep.member_vertices += p.vertices;
         rep.members_without_geometry += p.bare;
         rep.ring_relations += p.rings;
-        dangling.extend(p.dangling);
-        relrel.extend(p.relrel);
+        refs.extend(p.refs);
     }
-    rep.dangling = dangling.len() as u64;
-    rep.relrel = relrel.len() as u64;
-    if dangling != store.dangling {
-        let a = dangling.difference(&store.dangling).count();
-        let b = store.dangling.difference(&dangling).count();
-        let ex: Vec<_> = dangling
-            .symmetric_difference(&store.dangling)
-            .take(5)
-            .collect();
-        err(&|| format!("dangling reference table: {a} missing, {b} stale; e.g. {ex:?}"));
-    }
-    if relrel != store.relrel {
-        let a = relrel.difference(&store.relrel).count();
-        let b = store.relrel.difference(&relrel).count();
-        err(&|| format!("relation table: {a} pairs missing, {b} stale"));
+    refs.par_sort_unstable();
+    refs.dedup();
+    rep.refs = refs.len() as u64;
+    let stored: Vec<u128> = store.refs.range(0, u128::MAX)?.into_iter().map(|e| e.0).collect();
+    if refs != stored {
+        let (mut missing, mut stale, mut ex) = (0u64, 0u64, Vec::new());
+        let (mut i, mut j) = (0, 0);
+        while i < refs.len() || j < stored.len() {
+            if j == stored.len() || (i < refs.len() && refs[i] < stored[j]) {
+                missing += 1;
+                if ex.len() < 5 {
+                    ex.push(("missing", ref_parts(refs[i])));
+                }
+                i += 1;
+            } else if i == refs.len() || stored[j] < refs[i] {
+                stale += 1;
+                if ex.len() < 5 {
+                    ex.push(("stale", ref_parts(stored[j])));
+                }
+                j += 1;
+            } else {
+                i += 1;
+                j += 1;
+            }
+        }
+        err(&|| format!("reference tree: {missing} missing, {stale} stale; e.g. {ex:?}"));
     }
 
     // Space: extents in use and free extents tile the file without overlap.

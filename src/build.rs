@@ -13,7 +13,9 @@ use crate::nodeidx::{IdSet, NodeIndex, NodeIndexWriter, WayGeoms};
 use crate::pbf::PbfIndex;
 use crate::rings;
 use crate::spill::{Spill, Worker, Workers};
-use crate::store::{IdMapBuilder, Page, Store, NODE, PAGE_BITS, REL, WAY};
+use crate::envelope::{K_IDMAP_NODE, K_REFS_NODE};
+use crate::store::{ref_key, IdMapBuilder, Page, Store, NODE, PAGE_BITS, REL, WAY};
+use crate::tree::BulkLoader;
 use crate::tile::{BBox, Tile, NO_COORD, ZMAX};
 use crate::util::{mib, peak_rss_mib, Phases};
 use anyhow::{bail, Context, Result};
@@ -45,7 +47,9 @@ pub struct BuildReport {
     pub tagged_nodes: u64,
     pub way_refs: u64,
     pub missing_way_nodes: u64,
-    pub dangling: u64,
+    /// Entries of the reference tree: relation members, and way nodes that
+    /// are not in the file.
+    pub refs: u64,
     pub rel_members: u64,
     pub rel_vertices: u64,
     pub member_ways: u64,
@@ -62,7 +66,6 @@ pub struct BuildReport {
     pub idmap_runs: [u64; 3],
     pub idmap_home_runs: [u64; 3],
     pub idmap_bytes: [u64; 3],
-    pub idmap_pages: [u64; 3],
     pub file_bytes: u64,
     pub phases: Vec<(String, f64, f64)>,
     pub peak_rss_mib: f64,
@@ -297,10 +300,8 @@ struct RelOut {
     with_meta: u64,
     members: u64,
     vertices: u64,
-    /// (member relation, parent relation).
-    relrel: Vec<(i64, i64)>,
-    /// (member type, member, relation) for members without coordinates.
-    dangling: Vec<(u8, i64, i64)>,
+    /// Reference keys of every member.
+    refs: Vec<u128>,
 }
 
 fn rel_block(
@@ -342,19 +343,12 @@ fn rel_block(
                         }
                         MEMBER_WAY
                     }
-                    RelMemberType::Relation => {
-                        out.relrel.push((m.member_id, id));
-                        MEMBER_REL
-                    }
+                    RelMemberType::Relation => MEMBER_REL,
                 };
-                let mut valid = false;
                 for k in before..lons.len() {
                     bbox.add(lons[k], lats[k]);
-                    valid |= lons[k] != NO_COORD;
                 }
-                if !valid && ty != MEMBER_REL {
-                    out.dangling.push((ty, m.member_id, id));
-                }
+                out.refs.push(ref_key(ty as usize, m.member_id, REL, id)?);
                 mem.push((ty, m.member_id, role, (lons.len() - before) as u32));
             }
             let home = Tile::home_of(&bbox, id);
@@ -770,7 +764,7 @@ pub fn build(input: &Path, output: &Path, opts: &BuildOpts) -> Result<BuildRepor
     ph.mark("nodes");
 
     // Ways.
-    let mut dangling: Vec<(u8, i64, u8, i64)> = Vec::new();
+    let mut refs: Vec<u128> = Vec::new();
     let mut way_geoms = WayGeoms::default();
     idx.ordered(
         idx.way_range(),
@@ -781,7 +775,7 @@ pub fn build(input: &Path, output: &Path, opts: &BuildOpts) -> Result<BuildRepor
             rep.way_refs += out.refs;
             rep.missing_way_nodes += out.missing;
             for (n, w) in out.dangling {
-                dangling.push((NODE as u8, n, WAY as u8, w));
+                refs.push(ref_key(NODE, n, WAY, w)?);
             }
             let mut at = 0usize;
             for (id, n) in out.geoms {
@@ -800,7 +794,6 @@ pub fn build(input: &Path, output: &Path, opts: &BuildOpts) -> Result<BuildRepor
     ph.mark("ways");
 
     // Relations.
-    let mut relrel: Vec<(i64, i64)> = Vec::new();
     idx.ordered(
         idx.rel_range(),
         |block| {
@@ -818,10 +811,7 @@ pub fn build(input: &Path, output: &Path, opts: &BuildOpts) -> Result<BuildRepor
             with_meta += out.with_meta;
             rep.rel_members += out.members;
             rep.rel_vertices += out.vertices;
-            relrel.extend(out.relrel);
-            for (ty, m, r) in out.dangling {
-                dangling.push((ty, m, REL as u8, r));
-            }
+            refs.extend(out.refs);
             for (id, t) in out.runs {
                 idmaps[REL].push(id, t)?;
             }
@@ -912,46 +902,75 @@ pub fn build(input: &Path, output: &Path, opts: &BuildOpts) -> Result<BuildRepor
     }
     let roots = crate::store::Roots::of(&addrs);
     drop(addrs);
+    let gen = store.sb.generation + 1;
     for (ty, b) in idmaps.iter_mut().enumerate() {
         b.finish();
         rep.idmap_home_runs[ty] = b.runs;
         let roots = &roots;
         let bounds = &bounds[ty];
-        let pages: Vec<(u32, Vec<u8>, u64)> = std::mem::take(&mut b.done)
-            .par_iter()
-            .map(|(pn, bytes)| -> Result<(u32, Vec<u8>, u64)> {
-                let base = (*pn as i64) << PAGE_BITS;
-                let page = Page::decode(bytes)?.remap_runs(|start, end, t, emit| {
-                    if t == Tile::ABSENT {
-                        return emit(start, t);
-                    }
-                    let root = roots.root_of(t);
-                    let Some(list) = bounds.get(&root) else {
-                        return emit(start, root);
-                    };
-                    // The block of the first ID of the run, then every
-                    // block that begins inside the run.
-                    let (lo, hi) = (base + start as i64, base + end as i64);
-                    let i = list.partition_point(|b| b.0 <= lo);
-                    emit(start, list[i.saturating_sub(1)].1);
-                    for b in list[i..].iter().take_while(|b| b.0 < hi) {
-                        emit((b.0 - base) as u32, b.1);
-                    }
-                });
-                Ok((*pn, page.encode(), page.runs() as u64))
-            })
-            .collect::<Result<_>>()?;
-        rep.idmap_runs[ty] = pages.iter().map(|p| p.2).sum();
-        rep.idmap_pages[ty] = pages.len() as u64;
-        rep.idmap_bytes[ty] = pages.iter().map(|p| p.1.len() as u64).sum();
-        store.idmap_install(ty, pages.into_iter().map(|p| (p.0, p.1)).collect())?;
+        let done = std::mem::take(&mut b.done);
+        let before = store.written[1];
+        let mut w = store.node_writer(1);
+        let mut tree = BulkLoader::<Tile>::new(K_IDMAP_NODE, gen);
+        let mut last: Option<Tile> = None;
+        let mut runs = 0u64;
+        // A chunk of pages at a time, so that the runs are never all in
+        // memory.
+        for chunk in done.chunks(256) {
+            let remapped: Vec<Vec<(i64, Tile)>> = chunk
+                .par_iter()
+                .map(|(pn, bytes)| -> Result<Vec<(i64, Tile)>> {
+                    let base = (*pn as i64) << PAGE_BITS;
+                    let page = Page::decode(bytes)?.remap_runs(|start, end, t, emit| {
+                        if t == Tile::ABSENT {
+                            return emit(start, t);
+                        }
+                        let root = roots.root_of(t);
+                        let Some(list) = bounds.get(&root) else {
+                            return emit(start, root);
+                        };
+                        // The block of the first ID of the run, then every
+                        // block that begins inside the run.
+                        let (lo, hi) = (base + start as i64, base + end as i64);
+                        let i = list.partition_point(|b| b.0 <= lo);
+                        emit(start, list[i.saturating_sub(1)].1);
+                        for b in list[i..].iter().take_while(|b| b.0 < hi) {
+                            emit((b.0 - base) as u32, b.1);
+                        }
+                    });
+                    Ok(page.run_list().map(|(s, t)| (base + s as i64, t)).collect())
+                })
+                .collect::<Result<_>>()?;
+            for (id, t) in remapped.into_iter().flatten() {
+                if last != Some(t) {
+                    tree.push(id as u128, t, &mut w)?;
+                    last = Some(t);
+                    runs += 1;
+                }
+            }
+        }
+        drop(done);
+        let (root, height) = tree.finish(&mut w)?;
+        w.finish()?;
+        drop(w);
+        store.idmaps[ty].install(root, height)?;
+        rep.idmap_runs[ty] = runs;
+        rep.idmap_bytes[ty] = store.written[1] - before;
     }
-    for (c, p) in relrel {
-        store.relrel_insert(c, p);
-    }
-    rep.dangling = dangling.len() as u64;
-    for (mt, m, rt, r) in dangling {
-        store.dangling_insert(mt as usize, m, rt as usize, r);
+    // The reference tree.
+    refs.par_sort_unstable();
+    refs.dedup();
+    rep.refs = refs.len() as u64;
+    {
+        let mut w = store.node_writer(2);
+        let mut tree = BulkLoader::<()>::new(K_REFS_NODE, gen);
+        for k in refs {
+            tree.push(k, (), &mut w)?;
+        }
+        let (root, height) = tree.finish(&mut w)?;
+        w.finish()?;
+        drop(w);
+        store.refs.install(root, height)?;
     }
     store.sb.counts = rep.counts;
     store.sb.repl_seq = idx.repl_seq;
@@ -973,9 +992,9 @@ pub fn build(input: &Path, output: &Path, opts: &BuildOpts) -> Result<BuildRepor
 impl BuildReport {
     pub fn print(&self, input_bytes: u64) {
         let total: u64 = self.frame_bytes.iter().sum();
-        println!("elements: {} nodes ({} tagged), {} ways ({} refs, {} missing nodes), {} relations ({} members, {} inline vertices, {} distinct member ways); {} references to elements not in the file",
+        println!("elements: {} nodes ({} tagged), {} ways ({} refs, {} missing nodes), {} relations ({} members, {} inline vertices, {} distinct member ways); {} entries in the reference tree",
             self.counts[0], self.tagged_nodes, self.counts[1], self.way_refs, self.missing_way_nodes,
-            self.counts[2], self.rel_members, self.rel_vertices, self.member_ways, self.dangling);
+            self.counts[2], self.rel_members, self.rel_vertices, self.member_ways, self.refs);
         println!("blocks: {} holding {:.1} MiB (mean {:.1} KiB); {} elements are in tiles with more than one block",
             self.blocks, mib(self.block_bytes),
             self.block_bytes as f64 / 1024.0 / self.blocks.max(1) as f64, self.placed);
@@ -990,8 +1009,8 @@ impl BuildReport {
             );
         }
         for (ty, name) in ["node", "way", "relation"].iter().enumerate() {
-            println!("{name} ID map: {} pages, {} runs ({} by home tile), {:.1} MiB ({:.3} bytes per element)",
-                self.idmap_pages[ty], self.idmap_runs[ty], self.idmap_home_runs[ty], mib(self.idmap_bytes[ty]),
+            println!("{name} ID map: {} runs ({} by home tile), {:.1} MiB ({:.3} bytes per element)",
+                self.idmap_runs[ty], self.idmap_home_runs[ty], mib(self.idmap_bytes[ty]),
                 self.idmap_bytes[ty] as f64 / self.counts[ty].max(1) as f64);
         }
         println!(

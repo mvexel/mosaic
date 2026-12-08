@@ -206,7 +206,8 @@ offset 8192   extents
 ```
 
 Everything after the superblocks is an *extent*: a run of 32-byte units
-holding one block, one ID map page or one table. An extent is identified by
+holding one block, one tree node, the free-space snapshot or a free-space
+journal segment. An extent is identified by
 its byte offset and byte length.
 
 ### Superblock
@@ -227,10 +228,10 @@ its byte offset and byte length.
 | 112 | 4 | block weight bound |
 | 116 | 1 | `refs_zmax`: relations homed at this zoom or above are in the reference index; 16 means all |
 | 117 | 3 | reserved, zero |
-| 120 | 13 × 16 | roots: offset u64, length u32, tree height u8 (slot 0 directory tree, 1–3 ID map tables of nodes, ways and relations, 4 free-space snapshot, 5 relation table, 6 dangling reference table, 7 newest free-space journal segment; the others zero) |
+| 120 | 13 × 16 | roots: offset u64, length u32, tree height u8 (slot 0 directory tree, 1–3 ID map trees of nodes, ways and relations, 4 free-space snapshot, 5 reference tree, 6 newest free-space journal segment; the others zero) |
 | 328 | 2 + 256 | replication base URL: length u16, bytes |
 | 586 | 1 + 64 | program that wrote the file: length u8, bytes |
-| 651 | 4 | committed bytes of the journal segment in root slot 7 (u32) |
+| 651 | 4 | committed bytes of the journal segment in root slot 6 (u32) |
 | *h* | 8 | XXH3-64 of bytes 0 to *h* |
 
 The rest of the 4096-byte slot is zero. A later minor version only appends
@@ -253,8 +254,8 @@ of these bits. Version 1.0 defines one:
 
 ### Envelope
 
-Every extent other than a block (tree nodes, tables, ID map pages) is an
-envelope:
+Every extent other than a block or a journal segment (tree nodes, the
+free-space snapshot) is an envelope:
 
 ```
 envelope = kind:u8  flags:u8  raw_len:varint  stored_len:varint  payload  checksum:u64
@@ -263,8 +264,8 @@ envelope = kind:u8  flags:u8  raw_len:varint  stored_len:varint  payload  checks
 `flags` bit 0 says the payload is a zstd frame inflating to `raw_len`
 bytes; otherwise `stored_len` equals `raw_len`. The checksum is XXH3-64 of
 every byte before it. The kind names what the extent holds (1 directory
-tree node, 3 ID map table, 4 ID map page, 5 free-space snapshot, 6 relation table,
-7 dangling reference table; 2 is unused), and a reader checks it. An
+tree node, 2 ID map tree node, 3 reference tree node, 4 free-space
+snapshot), and a reader checks it. An
 extent may be longer than its envelope; the bytes after it are ignored.
 
 ### Trees
@@ -304,29 +305,36 @@ nothing else.
   the blocks of a tile by part. Value: the block's extent, as offset in
   units (delta from the previous entry, signed) and length in bytes.
 
-### Tables
+- **ID maps**, one per element type: element ID to block address, as runs.
+  Key: the first ID of a run. Value: a block address (below). Every ID from
+  a run's key up to the next run's key maps to that block; an ID below the
+  first key maps to nothing. An ID that is not in the file may map to any
+  block, and a reader confirms by looking in it: a run continues across
+  absent IDs, which keeps a regional file's maps small. Neighbouring runs
+  name different blocks.
+- **Reference tree.** A set (values are empty): one key for every member of
+  every relation, present in the file or not, and one for every way node
+  that is not in the file. Key: member type × 2⁶² + member ID in the high
+  64 bits, referrer type × 2⁶² + referrer ID in the low 64 bits (types: 0
+  node, 1 way, 2 relation). The referrers of one element are thus one key
+  range. A member listed twice in a relation has one key.
 
-A table is the payload of an envelope.
+A block address value is coded against the previous value of the leaf (the
+first against "no entry", zoom code 30):
 
-- **ID maps**, one per element type. A map is divided into pages of 65 536
-  IDs. A page is a list of runs `(first ID in page, block address)`: every
-  ID from one run's start to the next maps to that block. An ID that is not
-  in the file may map to any block; a reader confirms by looking in it. This
-  lets a run continue across IDs that are absent, which keeps a regional
-  file's maps small. Runs are delta coded (start; zoom when it changes; part
-  number when not zero; x and y deltas) and the page is zstd compressed
-  when that is smaller. The map's table lists the extent of each page.
-- **Relation table.** Pairs (member relation, parent relation), for every
-  relation that is a member of a relation.
-- **Dangling reference table.** Entries (type and ID of an element, type and
-  ID of a way or relation referring to it), for every reference that holds
-  no coordinate: a way node that is not in the file, a relation member that
-  is not in the file or has no located vertex. Empty when the data has full
-  referential integrity, as a planet has. A regional extract has an entry
-  for each relation member outside the extract.
-The last two tables exist because the point search of section 1 follows
-coordinates. A reference without coordinates cannot be found that way, so it
-is recorded.
+```
+address = flags:varint  [zoom:u8]  [part:varint]  position
+flags   = bit 0: zoom follows (it differs from the previous value's)
+          bit 1: part follows (it is not zero)
+position = spatial tile: zigzag(x − previous x)  zigzag(y − previous y)
+                         (the previous x and y are 0 if it was not spatial)
+           group tile:   group:varint
+           no entry:     nothing
+```
+
+The reference tree exists because the point search of section 1 follows
+coordinates: it cannot find the relations of a member, nor a way node that
+has no coordinates in the file.
 
 ### Free space
 
@@ -385,9 +393,9 @@ generation.
 
 Nothing in use is overwritten. A commit:
 
-1. writes each changed block, ID map page and table to free space or to the
-   end of the file, the tree nodes it rewrites side by side in one region,
-   and then its free-space record or a new snapshot;
+1. writes each changed block to free space or to the end of the file, the
+   tree nodes it rewrites side by side in one region, and then its
+   free-space record or a new snapshot;
 2. syncs the file;
 3. writes the superblock, with the next generation, to the slot the current
    superblock does not occupy;
@@ -423,14 +431,13 @@ apply-changes`.
    node has that coordinate replaced, and moves to another block if its
    home changed.
 4. **Relations in the diff.** Member coordinates come from the diff, else
-   from the relation's previous version, else from the member's record.
-5. **Relations that use a changed way or moved node.** Found the same way
-   as in step 3, from one old vertex of each changed way, by inflating frame
-   11 of the candidate blocks. Their member coordinates and ring recipes are
-   rebuilt.
-6. **Arrivals.** An element that is new to the file is looked up in the
-   dangling reference table; ways and relations that were waiting for it are
-   patched.
+   from the relation's previous version, else from the member's record. The
+   reference tree gains the members the new version adds and loses the ones
+   it drops.
+5. **Relations that use a changed way or node.** Found in the reference
+   tree. Their member coordinates and ring recipes are rebuilt.
+6. **Arrivals.** A node that is new to the file is looked up in the
+   reference tree; ways that were waiting for it are patched.
 7. Changed blocks are re-encoded, split if needed, and the commit of
    section 5 is made.
 
@@ -444,22 +451,16 @@ apply-changes`.
 - **An area**: walk the directory from the world tile, descend into tiles
   whose extended area meets the box, and read their blocks: nodes and ways
   always, relations if a relation box meets the area.
-- **One element by ID**: ID map page, then the block.
+- **One element by ID**: the ID map's run at or below the ID, then the
+  block.
 
 ## 8. Limits of the prototype
 
 - One writer, no reader tracking (section 5).
 - Blocks are never merged. A region that loses most of its data keeps small
   blocks.
-- An update scans the member lists (frame 11) of every block of the low-zoom
-  tiles above a change. On a planet that is the member lists of all large
-  relations, for every commit. A way-to-relation index for those tiles
-  would replace the scan.
-- The page table of each ID map and the two reference tables are rewritten
-  whole when they change. Their size, not the size of the
-  diff, sets a floor on the bytes written per commit.
-- Element IDs must be non-negative: files with negative IDs (from editors)
-  are refused at build. Node coordinates must be within ±180° and ±90°.
+- Element IDs must be at least 0 and below 2⁶²: files with negative IDs
+  (from editors) are refused at build. Node coordinates must be within ±180° and ±90°.
 - One version per element: history files are refused at build.
 - The bulk build needs input sorted by type and ID, as planet files and
   osmium output are. It keeps the coordinates of every node, 8 bytes each,

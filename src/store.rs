@@ -8,13 +8,13 @@
 //! generation, so a commit is atomic. Extents released by a commit become
 //! reusable only once that commit is durable.
 
-use crate::envelope::{self, K_DANGLING, K_DIR_NODE, K_FREE, K_IDMAP_PAGE, K_IDMAP_TABLE, K_RELREL};
+use crate::envelope::{self, K_DIR_NODE, K_FREE, K_IDMAP_NODE, K_REFS_NODE};
 use crate::tile::{BBox, Tile};
 use crate::space::{self, Allocator};
 use crate::tree::{NodeWriter, Tree};
 use crate::varint::{put_i, put_u, Rd};
 use anyhow::{bail, Context, Result};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::os::unix::fs::FileExt;
 use std::path::Path;
@@ -75,11 +75,10 @@ impl Extent {
 pub const ROOT_DIR: usize = 0;
 pub const ROOT_IDMAP: usize = 1; // three slots: nodes, ways, relations
 pub const ROOT_FREE: usize = 4;
-pub const ROOT_RELREL: usize = 5;
-pub const ROOT_DANGLING: usize = 6;
+pub const ROOT_REFS: usize = 5;
 /// The newest segment of the free-space journal; `Super::journal_used` says
 /// how many of its bytes are committed. `ROOT_FREE` holds the snapshot.
-pub const ROOT_JOURNAL: usize = 7;
+pub const ROOT_JOURNAL: usize = 6;
 pub const NROOTS: usize = 16;
 
 #[derive(Clone, Default, Debug)]
@@ -264,10 +263,6 @@ impl Super {
     pub fn root(&self, slot: usize) -> Extent {
         self.roots[slot].0
     }
-
-    pub fn set_root(&mut self, slot: usize, e: Extent) -> Extent {
-        std::mem::replace(&mut self.roots[slot].0, e)
-    }
 }
 
 /// The file, for reading extents: mapped when the store is read-only, read
@@ -355,12 +350,14 @@ const REGION_UNITS: u64 = (256 << 10) / UNIT;
 
 /// Writes the nodes of a commit's trees side by side into one region,
 /// with one write; a commit that needs more than a region takes another.
-struct TreeWriter<'a> {
+pub struct TreeWriter<'a> {
     src: &'a Source,
     alloc: &'a mut Allocator,
     writes: &'a AtomicU64,
     crash_at: u64,
-    written: &'a mut u64,
+    written: &'a mut [u64; 3],
+    /// The slot of `written` the nodes count in.
+    pub kind: usize,
     buf: Vec<u8>,
     /// Offset and length of the region, in units; no region if empty.
     region: (u64, u64),
@@ -372,7 +369,8 @@ impl<'a> TreeWriter<'a> {
         alloc: &'a mut Allocator,
         writes: &'a AtomicU64,
         crash_at: u64,
-        written: &'a mut u64,
+        written: &'a mut [u64; 3],
+        kind: usize,
     ) -> Self {
         TreeWriter {
             src,
@@ -380,13 +378,14 @@ impl<'a> TreeWriter<'a> {
             writes,
             crash_at,
             written,
+            kind,
             buf: Vec::new(),
             region: (0, 0),
         }
     }
 
     /// Write the region and give back what it did not use.
-    fn finish(&mut self) -> Result<()> {
+    pub fn finish(&mut self) -> Result<()> {
         let (off, units) = self.region;
         if units == 0 {
             return Ok(());
@@ -412,7 +411,7 @@ impl NodeWriter for TreeWriter<'_> {
         let off = self.region.0 * UNIT + self.buf.len() as u64;
         self.buf.extend_from_slice(bytes);
         self.buf.resize(self.buf.len().div_ceil(UNIT as usize) * UNIT as usize, 0);
-        *self.written += bytes.len() as u64;
+        self.written[self.kind] += bytes.len() as u64;
         Ok(Extent {
             off,
             len: bytes.len() as u32,
@@ -424,6 +423,35 @@ impl NodeWriter for TreeWriter<'_> {
             self.alloc.release(e.off / UNIT, e.units());
         }
     }
+}
+
+/// IDs are below 2⁶², so that a reference fits a 128-bit key.
+pub const MAX_ID: i64 = (1 << 62) - 1;
+
+pub fn check_id(id: i64) -> Result<()> {
+    if id < 0 {
+        bail!("element ID {id}: negative IDs (as in files from editors such as JOSM) are not supported");
+    }
+    if id > MAX_ID {
+        bail!("element ID {id}: IDs of 2^62 and above are not supported");
+    }
+    Ok(())
+}
+
+/// Key of a reference in the reference tree: the member type and ID in the
+/// high half, the referrer type and ID in the low half, so that the
+/// referrers of one element are one range.
+pub fn ref_key(mty: usize, mid: i64, rty: usize, rid: i64) -> Result<u128> {
+    check_id(mid)?;
+    check_id(rid)?;
+    Ok((((mty as u128) << 62 | mid as u128) << 64) | (rty as u128) << 62 | rid as u128)
+}
+
+/// (member type, member ID, (referrer type, referrer ID)) of a key.
+pub fn ref_parts(k: u128) -> (usize, i64, (usize, i64)) {
+    let (hi, lo) = ((k >> 64) as u64, k as u64);
+    let id = |v: u64| (v & MAX_ID as u64) as i64;
+    ((hi >> 62) as usize, id(hi), ((lo >> 62) as usize, id(lo)))
 }
 
 /// The program and version that writes files, for the superblock.
@@ -591,6 +619,9 @@ impl Roots {
 // ---- ID maps ---------------------------------------------------------------
 
 pub const PAGE_BITS: u32 = 16;
+/// Envelope kind of the pages an `IdMapBuilder` keeps in memory; they are
+/// never written to a file.
+const K_BUILD_PAGE: u8 = 0xf0;
 const PAGE_SIZE: u32 = 1 << PAGE_BITS;
 
 /// One page of an ID map: runs of consecutive IDs in the same block.
@@ -608,20 +639,27 @@ impl Page {
         }
     }
 
+    /// (offset in the page, tile) of every run.
+    pub fn run_list(&self) -> impl Iterator<Item = (u32, Tile)> + '_ {
+        self.starts.iter().copied().zip(self.codes.iter().copied())
+    }
+
     pub fn runs(&self) -> usize {
         self.starts.len()
     }
 
-    #[inline]
+    #[cfg(test)]
     fn find(&self, off: u32) -> usize {
         self.starts.partition_point(|&s| s <= off) - 1
     }
 
+    #[cfg(test)]
     pub fn get(&self, off: u32) -> Tile {
         self.codes[self.find(off)]
     }
 
     /// Returns whether the page changed.
+    #[cfg(test)]
     pub fn set(&mut self, off: u32, t: Tile) -> bool {
         let i = self.find(off);
         if self.codes[i] == t {
@@ -712,11 +750,11 @@ impl Page {
             }
             ps = s;
         }
-        envelope::wrap(K_IDMAP_PAGE, &raw)
+        envelope::wrap(K_BUILD_PAGE, &raw)
     }
 
     pub fn decode(b: &[u8]) -> Result<Page> {
-        let raw = envelope::unwrap(K_IDMAP_PAGE, b)?;
+        let raw = envelope::unwrap(K_BUILD_PAGE, b)?;
         let mut rd = Rd::new(&raw);
         let n = rd.get_u() as usize;
         if n == 0 || n > PAGE_SIZE as usize {
@@ -758,16 +796,6 @@ impl Page {
         }
         Ok(p)
     }
-}
-
-/// Element ID to home tile, for one element type.
-#[derive(Default)]
-pub struct IdMap {
-    pages: Vec<Extent>,
-    cache: HashMap<u32, Page>,
-    dirty: BTreeSet<u32>,
-    /// The page table has changed since it was last written.
-    table_dirty: bool,
 }
 
 /// Builds an ID map from (id, home) pairs arriving in ascending ID order.
@@ -841,9 +869,7 @@ impl IdMapBuilder {
     }
 
     pub fn push(&mut self, id: i64, t: Tile) -> Result<()> {
-        if id < 0 {
-            bail!("element ID {id}: negative IDs (as in files from editors such as JOSM) are not supported");
-        }
+        check_id(id)?;
         let pn = (id as u64 >> PAGE_BITS) as u32;
         let off = (id as u64 & (PAGE_SIZE as u64 - 1)) as u32;
         if !self.started || pn != self.page_no {
@@ -890,20 +916,15 @@ pub struct Store {
     src: Arc<Source>,
     pub sb: Super,
     pub dir: Directory,
-    pub idmaps: [IdMap; 3],
+    /// Element ID to block, one tree per element type, of runs: the key is
+    /// the first ID of a run, the value the block of every ID from there to
+    /// the next run. An ID that is not in the file may map to any block.
+    pub idmaps: [Tree<Tile>; 3],
+    /// Every relation member, and every way node that is not in the file,
+    /// as `ref_key(member type, member ID, referrer type, referrer ID)`:
+    /// what the spatial index cannot find.
+    pub refs: Tree<()>,
     pub alloc: Allocator,
-    /// (member relation, parent relation) for every relation member of a
-    /// relation: a reference the spatial index cannot find.
-    pub relrel: BTreeSet<(i64, i64)>,
-    relrel_dirty: bool,
-    /// (type and ID of an element, type and ID of a way or relation that
-    /// refers to it) for every reference that has no coordinates in the
-    /// file: a way node that is not in the file, a relation member that is
-    /// not in the file or has no located vertex. The other references the
-    /// spatial index cannot find. Empty for a file with full referential
-    /// integrity.
-    pub dangling: BTreeSet<(u8, i64, u8, i64)>,
-    dangling_dirty: bool,
     /// Segments of the free-space journal, oldest first, with their
     /// committed bytes.
     journal: Vec<(Extent, u32)>,
@@ -949,6 +970,8 @@ impl Store {
         let src = Arc::new(Source::new(file, false)?);
         Ok(Store {
             dir: Directory::new(Tree::empty(K_DIR_NODE, src.clone())),
+            idmaps: [0, 1, 2].map(|_| Tree::empty(K_IDMAP_NODE, src.clone())),
+            refs: Tree::empty(K_REFS_NODE, src.clone()),
             src,
             sb: Super {
                 target_weight,
@@ -957,12 +980,7 @@ impl Store {
                 creator: creator(),
                 ..Default::default()
             },
-            idmaps: Default::default(),
             alloc,
-            relrel: BTreeSet::new(),
-            relrel_dirty: false,
-            dangling: BTreeSet::new(),
-            dangling_dirty: false,
             journal: Vec::new(),
             journal_bytes: 0,
             snapshot_len: 0,
@@ -1026,16 +1044,20 @@ impl Store {
         let dir = Directory::new(
             Tree::open(K_DIR_NODE, src.clone(), droot, dheight).context("directory")?,
         );
+        let mut idmaps = Vec::with_capacity(3);
+        for ty in 0..3 {
+            let (r, h) = sb.roots[ROOT_IDMAP + ty];
+            idmaps.push(Tree::open(K_IDMAP_NODE, src.clone(), r, h).context("ID map")?);
+        }
+        let (r, h) = sb.roots[ROOT_REFS];
+        let refs = Tree::open(K_REFS_NODE, src.clone(), r, h).context("reference tree")?;
         let mut s = Store {
             src,
             sb,
             dir,
-            idmaps: Default::default(),
+            idmaps: idmaps.try_into().map_err(|_| anyhow::anyhow!("ID maps"))?,
+            refs,
             alloc: Allocator::default(),
-            relrel: BTreeSet::new(),
-            relrel_dirty: false,
-            dangling: BTreeSet::new(),
-            dangling_dirty: false,
             journal: Vec::new(),
             journal_bytes: 0,
             snapshot_len: 0,
@@ -1047,52 +1069,7 @@ impl Store {
             crash_at: crash_at_from_env(),
         };
 
-        // ID map page tables.
-        for ty in 0..3 {
-            let b = s.read_table(s.sb.root(ROOT_IDMAP + ty), K_IDMAP_TABLE)?;
-            let mut rd = Rd::new(&b);
-            let n = rd.get_u() as usize;
-            let mut pages = Vec::with_capacity(n);
-            for _ in 0..n {
-                let off = rd.get_u() * UNIT;
-                let len = rd.get_u() as u32;
-                pages.push(Extent { off, len });
-            }
-            if rd.err {
-                bail!("ID map table truncated");
-            }
-            s.idmaps[ty].pages = pages;
-        }
         s.load_space()?;
-        let b = s.read_table(s.sb.root(ROOT_RELREL), K_RELREL)?;
-        let mut rd = Rd::new(&b);
-        let n = rd.get_u();
-        let (mut c, mut p) = (0i64, 0i64);
-        for _ in 0..n {
-            let dc = rd.get_i();
-            c += dc;
-            if dc != 0 {
-                p = 0;
-            }
-            p += rd.get_i();
-            if rd.err {
-                bail!("relation table truncated");
-            }
-            s.relrel.insert((c, p));
-        }
-        let b = s.read_table(s.sb.root(ROOT_DANGLING), K_DANGLING)?;
-        let mut rd = Rd::new(&b);
-        let n = rd.get_u();
-        let (mut m, mut r) = (0i64, 0i64);
-        for _ in 0..n {
-            let tag = rd.get_u8();
-            m += rd.get_i();
-            r += rd.get_i();
-            if rd.err || tag >= 16 {
-                bail!("dangling reference table corrupt");
-            }
-            s.dangling.insert((tag >> 2, m, tag & 3, r));
-        }
         Ok(s)
     }
 
@@ -1261,11 +1238,6 @@ impl Store {
         Ok(raw.into_owned())
     }
 
-    fn write_table(&mut self, kind: u8, raw: &[u8]) -> Result<Extent> {
-        let b = envelope::wrap(kind, raw);
-        self.write_new(&b, 2)
-    }
-
     /// Write bytes to newly allocated space.
     pub fn write_new(&mut self, bytes: &[u8], kind: usize) -> Result<Extent> {
         let e = Extent {
@@ -1311,111 +1283,99 @@ impl Store {
 
     // ---- ID maps ---------------------------------------------------------
 
-    fn load_page(&mut self, ty: usize, pn: u32) -> Result<()> {
-        if self.idmaps[ty].cache.contains_key(&pn) {
+    /// The block of element `id`, or `Tile::ABSENT` if the map has nothing
+    /// at or below it. For an ID that is not in the file, any block.
+    pub fn idmap_get(&self, ty: usize, id: i64) -> Result<Tile> {
+        if id < 0 {
+            return Ok(Tile::ABSENT);
+        }
+        Ok(self.idmaps[ty].floor(id as u128)?.map_or(Tile::ABSENT, |r| r.1))
+    }
+
+    /// Map `id` to `t`, splitting the run it is in and merging equal
+    /// neighbours.
+    pub fn idmap_set(&mut self, ty: usize, id: i64, t: Tile) -> Result<()> {
+        check_id(id)?;
+        let k = id as u128;
+        let m = &mut self.idmaps[ty];
+        let (start, old) = match m.floor(k)? {
+            Some((s, v)) => (Some(s), v),
+            None => (None, Tile::ABSENT),
+        };
+        if old == t {
             return Ok(());
         }
-        let e = self.idmaps[ty]
-            .pages
-            .get(pn as usize)
-            .copied()
-            .unwrap_or_default();
-        let page = if e.is_null() {
-            Page::empty()
+        // The IDs after `id` keep what they had.
+        match m.next_after(k)? {
+            // The next run starts right after `id`, or `id` was before any
+            // run (absent IDs may go with it): merge it if it is the same.
+            Some((nk, nv)) if nk == k + 1 || old == Tile::ABSENT => {
+                if nv == t {
+                    m.remove(nk)?;
+                }
+            }
+            _ if old != Tile::ABSENT => {
+                m.insert(k + 1, old)?;
+            }
+            _ => {}
+        }
+        // `id` itself: a run of its own, or the end of the run before.
+        let before = if start == Some(k) {
+            if k == 0 {
+                None
+            } else {
+                m.floor(k - 1)?.map(|r| r.1)
+            }
         } else {
-            Page::decode(&self.read_ext(e)?)?
+            Some(old)
         };
-        self.idmaps[ty].cache.insert(pn, page);
-        Ok(())
-    }
-
-    pub fn idmap_get(&mut self, ty: usize, id: i64) -> Result<Tile> {
-        if id < 0 {
-            return Ok(Tile::ABSENT);
-        }
-        let pn = (id as u64 >> PAGE_BITS) as u32;
-        if (pn as usize) >= self.idmaps[ty].pages.len() && !self.idmaps[ty].cache.contains_key(&pn)
-        {
-            return Ok(Tile::ABSENT);
-        }
-        self.load_page(ty, pn)?;
-        let off = (id as u64 & (PAGE_SIZE as u64 - 1)) as u32;
-        Ok(self.idmaps[ty].cache[&pn].get(off))
-    }
-
-    pub fn idmap_set(&mut self, ty: usize, id: i64, t: Tile) -> Result<()> {
-        if id < 0 {
-            bail!("element ID {id}: negative IDs (as in files from editors such as JOSM) are not supported");
-        }
-        let pn = (id as u64 >> PAGE_BITS) as u32;
-        self.load_page(ty, pn)?;
-        let off = (id as u64 & (PAGE_SIZE as u64 - 1)) as u32;
-        let m = &mut self.idmaps[ty];
-        if let Some(p) = m.cache.get_mut(&pn) {
-            if p.set(off, t) {
-                m.dirty.insert(pn);
-            }
+        if before == Some(t) {
+            m.remove(k)?;
+        } else {
+            m.insert(k, t)?;
         }
         Ok(())
     }
 
-    /// Install pages produced by an `IdMapBuilder`.
-    pub fn idmap_install(&mut self, ty: usize, pages: Vec<(u32, Vec<u8>)>) -> Result<()> {
-        let blobs: Vec<Vec<u8>> = pages.iter().map(|p| p.1.clone()).collect();
-        let before = self.written[0];
-        let exts = self.append_all(&blobs)?;
-        self.written[1] += self.written[0] - before;
-        self.written[0] = before;
-        for ((pn, _), e) in pages.iter().zip(exts) {
-            let m = &mut self.idmaps[ty];
-            if m.pages.len() <= *pn as usize {
-                m.pages.resize(*pn as usize + 1, Extent::default());
-            }
-            m.pages[*pn as usize] = e;
-            m.table_dirty = true;
-        }
+    // ---- references --------------------------------------------------------
+
+    pub fn ref_insert(&mut self, mty: usize, mid: i64, rty: usize, rid: i64) -> Result<()> {
+        self.refs.insert(ref_key(mty, mid, rty, rid)?, ())?;
         Ok(())
     }
 
-    /// One page of an ID map, decoded from the file (not from the cache of
-    /// pending changes). `None` when the page does not exist.
-    pub fn idmap_page(&self, ty: usize, pn: u32) -> Result<Option<Page>> {
-        match self.idmaps[ty].pages.get(pn as usize) {
-            Some(e) if !e.is_null() => Ok(Some(Page::decode(&self.read_ext(*e)?)?)),
-            _ => Ok(None),
-        }
+    pub fn ref_remove(&mut self, mty: usize, mid: i64, rty: usize, rid: i64) -> Result<()> {
+        self.refs.remove(ref_key(mty, mid, rty, rid)?)?;
+        Ok(())
     }
 
-    /// Drop decoded ID map pages that are not waiting to be written.
-    pub fn idmap_trim_cache(&mut self) {
-        for m in &mut self.idmaps {
-            let dirty = &m.dirty;
-            m.cache.retain(|pn, _| dirty.contains(pn));
-        }
+    /// The relations that have the element as a member, and the ways that
+    /// have it as a node while it is not in the file, as (type, ID).
+    pub fn referrers_of(&self, mty: usize, mid: i64) -> Result<Vec<(usize, i64)>> {
+        let lo = ref_key(mty, mid, 0, 0)?;
+        Ok(self
+            .refs
+            .range(lo, lo + (1u128 << 64))?
+            .into_iter()
+            .map(|(k, _)| ref_parts(k).2)
+            .collect())
     }
 
-    pub fn relrel_insert(&mut self, child: i64, parent: i64) {
-        self.relrel_dirty |= self.relrel.insert((child, parent));
+    /// Relations that have the relation `child` as a member.
+    pub fn parents_of(&self, child: i64) -> Result<Vec<i64>> {
+        Ok(self
+            .referrers_of(REL, child)?
+            .into_iter()
+            .filter(|r| r.0 == REL)
+            .map(|r| r.1)
+            .collect())
     }
 
-    pub fn relrel_remove(&mut self, child: i64, parent: i64) {
-        self.relrel_dirty |= self.relrel.remove(&(child, parent));
-    }
-
-    pub fn dangling_insert(&mut self, mty: usize, mid: i64, rty: usize, rid: i64) {
-        self.dangling_dirty |= self.dangling.insert((mty as u8, mid, rty as u8, rid));
-    }
-
-    pub fn dangling_remove(&mut self, mty: usize, mid: i64, rty: usize, rid: i64) {
-        self.dangling_dirty |= self.dangling.remove(&(mty as u8, mid, rty as u8, rid));
-    }
-
-    /// Ways and relations that refer to an element without holding
-    /// coordinates for it, as (type, ID).
-    pub fn referrers_of(&self, mty: usize, mid: i64) -> impl Iterator<Item = (usize, i64)> + '_ {
-        self.dangling
-            .range((mty as u8, mid, 0, i64::MIN)..=(mty as u8, mid, u8::MAX, i64::MAX))
-            .map(|d| (d.2 as usize, d.3))
+    /// A writer for the nodes of a bulk-loaded tree, written before the
+    /// commit that makes them current; `kind` is the slot of `written` they
+    /// count in. Call `finish` on it before the commit.
+    pub fn node_writer(&mut self, kind: usize) -> TreeWriter<'_> {
+        TreeWriter::new(&self.src, &mut self.alloc, &self.writes, self.crash_at, &mut self.written, kind)
     }
 
     /// Every extent the current state uses, with a label, for the
@@ -1430,107 +1390,35 @@ impl Store {
                 .map(|e| (e, "directory node")),
         );
         for m in &self.idmaps {
-            v.extend(m.pages.iter().map(|e| (*e, "ID map page")));
+            v.extend(m.node_extents()?.into_iter().map(|e| (e, "ID map node")));
         }
-        for e in [0, 1, 2].map(|ty| self.sb.root(ROOT_IDMAP + ty)) {
-            v.push((e, "ID map table"));
-        }
-        v.push((self.sb.root(ROOT_RELREL), "relation table"));
-        v.push((self.sb.root(ROOT_DANGLING), "dangling reference table"));
+        v.extend(self.refs.node_extents()?.into_iter().map(|e| (e, "reference node")));
         v.push((self.sb.root(ROOT_FREE), "free-space snapshot"));
         v.extend(self.journal.iter().map(|j| (j.0, "free-space journal")));
         v.retain(|e| !e.0.is_null());
         Ok(v)
     }
 
-    /// Relations that have `child` as a member.
-    pub fn parents_of(&self, child: i64) -> impl Iterator<Item = i64> + '_ {
-        self.relrel
-            .range((child, i64::MIN)..=(child, i64::MAX))
-            .map(|p| p.1)
-    }
-
     // ---- commit ----------------------------------------------------------
 
     /// Make everything written since the last commit the current state.
     pub fn commit(&mut self) -> Result<()> {
-        for ty in 0..3 {
-            let dirty: Vec<u32> = std::mem::take(&mut self.idmaps[ty].dirty)
-                .into_iter()
-                .collect();
-            for pn in &dirty {
-                let bytes = self.idmaps[ty].cache[pn].encode();
-                let e = self.write_new(&bytes, 1)?;
-                let m = &mut self.idmaps[ty];
-                if m.pages.len() <= *pn as usize {
-                    m.pages.resize(*pn as usize + 1, Extent::default());
-                }
-                let old = std::mem::replace(&mut m.pages[*pn as usize], e);
-                m.table_dirty = true;
-                self.release(old);
-            }
-            if !self.idmaps[ty].table_dirty {
-                continue;
-            }
-            self.idmaps[ty].table_dirty = false;
-            let mut raw = Vec::with_capacity(self.idmaps[ty].pages.len() * 4);
-            put_u(&mut raw, self.idmaps[ty].pages.len() as u64);
-            for e in &self.idmaps[ty].pages {
-                put_u(&mut raw, e.off / UNIT);
-                put_u(&mut raw, e.len as u64);
-            }
-            let e = self.write_table(K_IDMAP_TABLE, &raw)?;
-            let old = self.sb.set_root(ROOT_IDMAP + ty, e);
-            self.release(old);
-        }
-
-        if self.relrel_dirty {
-            let mut raw = Vec::with_capacity(self.relrel.len() * 4);
-            put_u(&mut raw, self.relrel.len() as u64);
-            let (mut pc, mut pp) = (0i64, 0i64);
-            for &(c, p) in &self.relrel {
-                put_i(&mut raw, c - pc);
-                if c != pc {
-                    pp = 0;
-                }
-                put_i(&mut raw, p - pp);
-                pc = c;
-                pp = p;
-            }
-            let e = self.write_table(K_RELREL, &raw)?;
-            let old = self.sb.set_root(ROOT_RELREL, e);
-            self.release(old);
-            self.relrel_dirty = false;
-        }
-
-        if self.dangling_dirty {
-            let mut raw = Vec::with_capacity(self.dangling.len() * 6);
-            put_u(&mut raw, self.dangling.len() as u64);
-            let (mut pm, mut pr) = (0i64, 0i64);
-            for &(mt, m, rt, r) in &self.dangling {
-                raw.push((mt << 2) | rt);
-                put_i(&mut raw, m - pm);
-                put_i(&mut raw, r - pr);
-                pm = m;
-                pr = r;
-            }
-            let e = self.write_table(K_DANGLING, &raw)?;
-            let old = self.sb.set_root(ROOT_DANGLING, e);
-            self.release(old);
-            self.dangling_dirty = false;
-        }
-
         let gen = self.sb.generation + 1;
-        let mut w = TreeWriter::new(
-            &self.src,
-            &mut self.alloc,
-            &self.writes,
-            self.crash_at,
-            &mut self.written[2],
-        );
+        // Every tree's nodes into one region.
+        let mut w = TreeWriter::new(&self.src, &mut self.alloc, &self.writes, self.crash_at, &mut self.written, 2);
         self.dir.tree.commit(gen, &mut w)?;
+        w.kind = 1;
+        for m in &mut self.idmaps {
+            m.commit(gen, &mut w)?;
+        }
+        w.kind = 2;
+        self.refs.commit(gen, &mut w)?;
         w.finish()?;
         self.sb.roots[ROOT_DIR] = self.dir.root();
+        for ty in 0..3 {
+            self.sb.roots[ROOT_IDMAP + ty] = self.idmaps[ty].root();
+        }
+        self.sb.roots[ROOT_REFS] = self.refs.root();
 
         self.commit_space()?;
 
@@ -1553,6 +1441,7 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::BTreeMap;
 
     #[test]
     fn page_set_get() {
@@ -1834,6 +1723,54 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    /// `idmap_set` against a map of the IDs that were set: every set ID
+    /// reads back, across commits and reopens, and no two neighbouring runs
+    /// name the same block.
+    #[test]
+    fn idmap_runs_against_model() {
+        let dir = std::env::temp_dir().join(format!("mosaic-idmap-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("t.mosaic");
+        let mut s = Store::create(&path, 65536).unwrap();
+        s.commit().unwrap();
+        let mut rng = 0x853c49e6748fea9bu64;
+        let mut next = move |n: u64| {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng % n
+        };
+        let tiles: Vec<Tile> = (0..6).map(|i| Tile::new(10, i, 3)).collect();
+        let mut model: BTreeMap<i64, Tile> = BTreeMap::new();
+        for round in 0..40 {
+            for _ in 0..400 {
+                let id = next(3000) as i64;
+                let t = tiles[next(tiles.len() as u64) as usize];
+                // Runs of consecutive IDs as well as scattered ones.
+                let n = if next(4) == 0 { 1 + next(30) as i64 } else { 1 };
+                for i in id..id + n {
+                    s.idmap_set(WAY, i, t).unwrap();
+                    model.insert(i, t);
+                }
+            }
+            for (&id, &t) in &model {
+                assert_eq!(s.idmap_get(WAY, id).unwrap(), t, "round {round}, id {id}");
+            }
+            s.commit().unwrap();
+            if round % 4 == 3 {
+                drop(s);
+                s = Store::open(&path, true).unwrap();
+            }
+            for (&id, &t) in &model {
+                assert_eq!(s.idmap_get(WAY, id).unwrap(), t, "round {round}, id {id}, committed");
+            }
+            let runs = s.idmaps[WAY].range(0, u128::MAX).unwrap();
+            assert!(runs.windows(2).all(|w| w[0].1 != w[1].1), "neighbouring runs with one block");
+        }
+        assert_eq!(s.idmap_get(NODE, 5).unwrap(), Tile::ABSENT);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     #[test]
     fn store_commit_reopen() {
         let dir = std::env::temp_dir().join(format!("mosaic-store-{}", std::process::id()));
@@ -1855,7 +1792,7 @@ mod tests {
             s.release(old.unwrap());
             s.commit().unwrap();
         }
-        let mut s = Store::open(&path, true).unwrap();
+        let s = Store::open(&path, true).unwrap();
         assert_eq!(s.sb.generation, 2);
         assert_eq!(s.dir.len(), 3);
         let t = Tile::new(8, 40, 90);
@@ -1877,7 +1814,6 @@ mod tests {
             s.idmap_get(NODE, 5_000_000_000).unwrap(),
             Tile::new(16, 5, 6)
         );
-        assert_eq!(s.idmap_get(NODE, 5_000_000_001).unwrap(), Tile::ABSENT);
         assert_eq!(s.idmap_get(WAY, 1).unwrap(), Tile::ABSENT);
         std::fs::remove_dir_all(&dir).ok();
     }

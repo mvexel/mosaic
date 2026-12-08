@@ -5,14 +5,17 @@
 //! envelope of `envelope.rs`:
 //!
 //! ```text
-//! node  = level:u8  gen:varint  count:varint  key-delta{count}  entry{count}
+//! node  = level:u8  gen:varint  count:varint  key{count}  entry{count}
 //! leaf entry  = value (delta coded against the previous value of the node)
 //! inner entry = child offset in units (signed delta)  length:varint
 //!               generation:varint  entries below:varint
 //! ```
 //!
-//! Level 0 is a leaf. Keys are LEB128 deltas from the previous key of the
-//! node, the first from zero. In an inner node the key of a child is a
+//! Level 0 is a leaf. Keys ascend strictly; each is coded against the
+//! previous key of the node (the first against zero) as one LEB128 number
+//! `d`: if the high 64 bits of the two keys are equal, `d = 2 × (difference
+//! of the keys)`; otherwise `d = 2 × (difference of the high halves) + 1`,
+//! followed by the low 64 bits of the key as a varint. In an inner node the key of a child is a
 //! lower bound of the keys below it, and child `i` holds every key from its
 //! own key up to the next child's; keys below the first child's key go to
 //! the first child. An inner entry carries the generation of the commit
@@ -30,6 +33,7 @@
 
 use crate::envelope;
 use crate::store::{Extent, Source, UNIT};
+use crate::tile::{Tile, ZMAX};
 use crate::varint::{put_i, put_u, Rd};
 use anyhow::{bail, Context, Result};
 use std::collections::{BTreeMap, HashMap};
@@ -40,8 +44,58 @@ pub const MAX_NODE: usize = 64 << 10;
 /// Default target sizes of a node's payload, before compression.
 pub const LEAF_TARGET: usize = 2048;
 pub const INNER_TARGET: usize = 4096;
-/// Decoded nodes kept in memory per tree.
-const CACHE_NODES: usize = 1 << 14;
+/// Target sizes of new trees: `MOSAIC_TREE_LEAF` (bytes) sets the leaf
+/// target, inner nodes twice that; for measuring node sizes.
+fn targets() -> (usize, usize) {
+    static T: std::sync::OnceLock<(usize, usize)> = std::sync::OnceLock::new();
+    *T.get_or_init(|| {
+        match std::env::var("MOSAIC_TREE_LEAF").ok().and_then(|v| v.parse::<usize>().ok()) {
+            Some(l) if (64..=MAX_NODE / 2).contains(&l) => (l, 2 * l),
+            _ => (LEAF_TARGET, INNER_TARGET),
+        }
+    })
+}
+
+/// Decoded leaves kept in memory per tree.
+const CACHE_LEAVES: usize = 1 << 14;
+/// Decoded inner nodes kept in memory per tree. Every lookup passes through
+/// them, and there are few: a tree of a million leaves has about 5000.
+const CACHE_INNER: usize = 1 << 16;
+
+/// Decoded nodes by offset. Leaves and inner nodes are bounded apart, so
+/// that a run of lookups over many leaves does not evict the inner nodes
+/// every lookup needs.
+struct NodeCache<V> {
+    leaves: HashMap<u64, Arc<Node<V>>>,
+    inner: HashMap<u64, Arc<Node<V>>>,
+}
+
+impl<V> NodeCache<V> {
+    fn new() -> Self {
+        NodeCache { leaves: HashMap::new(), inner: HashMap::new() }
+    }
+
+    fn get(&self, off: &u64) -> Option<&Arc<Node<V>>> {
+        self.inner.get(off).or_else(|| self.leaves.get(off))
+    }
+
+    fn insert(&mut self, off: u64, n: Arc<Node<V>>) {
+        let (m, cap) = if n.level == 0 {
+            (&mut self.leaves, CACHE_LEAVES)
+        } else {
+            (&mut self.inner, CACHE_INNER)
+        };
+        if m.len() >= cap {
+            m.clear();
+        }
+        m.insert(off, n);
+    }
+
+    fn remove(&mut self, off: &u64) {
+        self.leaves.remove(off);
+        self.inner.remove(off);
+    }
+}
 
 /// A value a tree stores. Values are delta coded against the previous value
 /// of the same leaf.
@@ -73,6 +127,88 @@ impl Value for () {
     fn zero() -> Self {}
     fn put(&self, _: &Self, _: &mut Vec<u8>) {}
     fn get(_: &mut Rd, _: &Self) -> Self {}
+}
+
+/// A block address: tiles of one leaf are mostly near one another, so the
+/// zoom is written when it changes, and x and y as differences.
+///
+/// ```text
+/// tile = flags:varint (bit 0: zoom follows, bit 1: part follows)  [zoom:u8]  [part:varint]
+///        spatial: dx:zigzag dy:zigzag;  group tile: group:varint;  absent: nothing
+/// ```
+impl Value for Tile {
+    fn zero() -> Self {
+        Tile::ABSENT
+    }
+    fn put(&self, prev: &Self, b: &mut Vec<u8>) {
+        let (z, part) = (self.z(), self.part());
+        put_u(b, (((part != 0) as u64) << 1) | (z != prev.z()) as u64);
+        if z != prev.z() {
+            b.push(z);
+        }
+        if part != 0 {
+            put_u(b, part as u64);
+        }
+        if self.is_spatial() {
+            let (px, py) = if prev.is_spatial() { (prev.x() as i64, prev.y() as i64) } else { (0, 0) };
+            put_i(b, self.x() as i64 - px);
+            put_i(b, self.y() as i64 - py);
+        } else if z != Tile::ABSENT.z() {
+            put_u(b, self.group());
+        }
+    }
+    fn get(rd: &mut Rd, prev: &Self) -> Self {
+        let f = rd.get_u();
+        let z = if f & 1 != 0 { rd.get_u8() } else { prev.z() };
+        let part = if f & 2 != 0 { rd.get_u() } else { 0 };
+        if f > 3 || part > u16::MAX as u64 {
+            rd.err = true;
+            return Tile::ABSENT;
+        }
+        let t = if z <= ZMAX {
+            let (px, py) = if prev.is_spatial() { (prev.x() as i64, prev.y() as i64) } else { (0, 0) };
+            let (x, y) = (px + rd.get_i(), py + rd.get_i());
+            if !(0..1 << z).contains(&x) || !(0..1 << z).contains(&y) {
+                rd.err = true;
+                return Tile::ABSENT;
+            }
+            Tile::new(z, x as u32, y as u32)
+        } else if z == Tile::ABSENT.z() {
+            Tile::ABSENT
+        } else if z == Tile::NONE.z() {
+            let g = rd.get_u();
+            if g >> 32 != 0 {
+                rd.err = true;
+                return Tile::ABSENT;
+            }
+            Tile::non_spatial(z, g)
+        } else {
+            rd.err = true;
+            return Tile::ABSENT;
+        };
+        t.with_part(part as u16)
+    }
+}
+
+/// A key coded against the key before it (see the module comment).
+fn put_key_after(b: &mut Vec<u8>, prev: u128, k: u128) {
+    let (ph, kh) = (prev >> 64, k >> 64);
+    if ph == kh {
+        put_key(b, (k - prev) << 1);
+    } else {
+        put_key(b, ((kh - ph) << 1) | 1);
+        put_u(b, k as u64);
+    }
+}
+
+fn get_key_after(rd: &mut Rd, prev: u128) -> Option<u128> {
+    let d = get_key(rd);
+    if d & 1 == 0 {
+        prev.checked_add(d >> 1)
+    } else {
+        let h = (prev >> 64).checked_add(d >> 1).filter(|&h| h >> 64 == 0)?;
+        Some((h << 64) | rd.get_u() as u128)
+    }
 }
 
 fn put_key(b: &mut Vec<u8>, mut v: u128) {
@@ -137,7 +273,7 @@ impl<V: Value> Node<V> {
         put_u(&mut b, self.keys.len() as u64);
         let mut p = 0u128;
         for &k in &self.keys {
-            put_key(&mut b, k - p);
+            put_key_after(&mut b, p, k);
             p = k;
         }
         if self.level == 0 {
@@ -171,12 +307,12 @@ impl<V: Value> Node<V> {
         let mut keys = Vec::with_capacity(n);
         let mut p = 0u128;
         for _ in 0..n {
-            let d = get_key(&mut rd);
-            p = p.checked_add(d).context("tree node: key overflow")?;
-            if !keys.is_empty() && d == 0 {
+            let k = get_key_after(&mut rd, p).context("tree node: key overflow")?;
+            if !keys.is_empty() && k <= p {
                 bail!("tree node: keys not ascending");
             }
-            keys.push(p);
+            keys.push(k);
+            p = k;
         }
         let (mut vals, mut kids) = (Vec::new(), Vec::new());
         if level == 0 {
@@ -236,10 +372,11 @@ pub struct Tree<V: Value> {
     height: u8,
     overlay: BTreeMap<u128, Option<V>>,
     len: u64,
-    cache: Mutex<HashMap<u64, Arc<Node<V>>>>,
-    /// Nodes written by the commit in progress whose parent is not written
-    /// yet: the writer may not have put them on disk, and the commit reads
-    /// some of them back to merge them.
+    cache: Mutex<NodeCache<V>>,
+    /// Nodes written by the commit in progress, kept until it ends: the
+    /// writer may not have put them on disk yet, and the commit reads some
+    /// of them back (to merge them, or when the root shrinks to one child).
+    /// A commit writes a few MB of nodes at most.
     fresh: Mutex<HashMap<u64, Arc<Node<V>>>>,
     pub leaf_target: usize,
     pub inner_target: usize,
@@ -255,10 +392,10 @@ impl<V: Value> Tree<V> {
             height: 0,
             overlay: BTreeMap::new(),
             len: 0,
-            cache: Mutex::new(HashMap::new()),
+            cache: Mutex::new(NodeCache::new()),
             fresh: Mutex::new(HashMap::new()),
-            leaf_target: LEAF_TARGET,
-            inner_target: INNER_TARGET,
+            leaf_target: targets().0,
+            inner_target: targets().1,
         }
     }
 
@@ -317,25 +454,15 @@ impl<V: Value> Tree<V> {
         let node = Arc::new(
             Node::decode(&raw).with_context(|| format!("tree node at {}", e.off))?,
         );
-        let mut c = self.cache.lock().map_err(|_| anyhow::anyhow!("tree cache"))?;
-        if c.len() >= CACHE_NODES {
-            c.clear();
-        }
-        c.insert(e.off, node.clone());
+        self.cache
+            .lock()
+            .map_err(|_| anyhow::anyhow!("tree cache"))?
+            .insert(e.off, node.clone());
         Ok(node)
     }
 
     fn lock_fresh(&self) -> Result<std::sync::MutexGuard<'_, HashMap<u64, Arc<Node<V>>>>> {
         self.fresh.lock().map_err(|_| anyhow::anyhow!("tree cache"))
-    }
-
-    /// Nodes whose parent is now written no longer need to be kept.
-    fn written(&self, items: &[(u128, Child)]) -> Result<()> {
-        let mut f = self.lock_fresh()?;
-        for (_, c) in items {
-            f.remove(&c.ext.off);
-        }
-        Ok(())
     }
 
     /// The node a pointer names, checked to be the one that was written
@@ -487,6 +614,115 @@ impl<V: Value> Tree<V> {
     }
 
     /// Extents of every committed node.
+    /// The greatest key at or below `key`, edits included.
+    pub fn floor(&self, key: u128) -> Result<Option<(u128, V)>> {
+        let committed = |k: u128| -> Result<Option<(u128, V)>> {
+            match self.root {
+                Some(r) => self.floor_in(&r, self.height - 1, k),
+                None => Ok(None),
+            }
+        };
+        // Edits at or below `key`, newest key first, merged with the
+        // committed floor. A removed edit only hides the committed entry
+        // with its key, so the tree is searched again only then.
+        let mut c = committed(key)?;
+        for (&ok, &ov) in self.overlay.range(..=key).rev() {
+            match c {
+                Some((ck, _)) if ok < ck => break,
+                Some((ck, _)) if ok == ck => match ov {
+                    Some(v) => return Ok(Some((ok, v))),
+                    None if ok == 0 => return Ok(None),
+                    None => c = committed(ok - 1)?,
+                },
+                _ => {
+                    if let Some(v) = ov {
+                        return Ok(Some((ok, v)));
+                    }
+                }
+            }
+        }
+        Ok(c)
+    }
+
+    fn floor_in(&self, c: &Child, level: u8, k: u128) -> Result<Option<(u128, V)>> {
+        let n = self.node(c, level)?;
+        let i = n.keys.partition_point(|&x| x <= k);
+        if level == 0 {
+            return Ok(i.checked_sub(1).map(|i| (n.keys[i], n.vals[i])));
+        }
+        // A child's key is a lower bound of its keys, so the floor is in the
+        // last child whose key is at or below `k`, or, if that child holds
+        // nothing at or below `k`, in the one before. Keys below the first
+        // child's key are in the first child.
+        for j in (0..i.max(1)).rev() {
+            if let Some(r) = self.floor_in(&n.kids[j], level - 1, k)? {
+                return Ok(Some(r));
+            }
+        }
+        Ok(None)
+    }
+
+    /// The least key above `key`, edits included.
+    pub fn next_after(&self, key: u128) -> Result<Option<(u128, V)>> {
+        if key == u128::MAX {
+            return Ok(None);
+        }
+        let committed = |k: u128| -> Result<Option<(u128, V)>> {
+            match self.root {
+                Some(r) => self.ceil_in(&r, self.height - 1, k),
+                None => Ok(None),
+            }
+        };
+        // As `floor`, upwards.
+        let mut c = committed(key + 1)?;
+        for (&ok, &ov) in self.overlay.range(key + 1..) {
+            match c {
+                Some((ck, _)) if ok > ck => break,
+                Some((ck, _)) if ok == ck => match ov {
+                    Some(v) => return Ok(Some((ok, v))),
+                    None if ok == u128::MAX => return Ok(None),
+                    None => c = committed(ok + 1)?,
+                },
+                _ => {
+                    if let Some(v) = ov {
+                        return Ok(Some((ok, v)));
+                    }
+                }
+            }
+        }
+        Ok(c)
+    }
+
+    /// The least committed key at or above `k`.
+    fn ceil_in(&self, c: &Child, level: u8, k: u128) -> Result<Option<(u128, V)>> {
+        let n = self.node(c, level)?;
+        if level == 0 {
+            let i = n.keys.partition_point(|&x| x < k);
+            return Ok(n.keys.get(i).map(|&key| (key, n.vals[i])));
+        }
+        // The child that would hold `k`, then the ones after it, whose keys
+        // are all above `k`: the first of them that holds anything.
+        let i = n.keys.partition_point(|&x| x <= k).max(1) - 1;
+        for j in i..n.kids.len() {
+            if let Some(r) = self.ceil_in(&n.kids[j], level - 1, k)? {
+                return Ok(Some(r));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Make a tree that a `BulkLoader` wrote this tree's content. The tree
+    /// must be empty and have no edits.
+    pub fn install(&mut self, root: Option<Child>, height: u8) -> Result<()> {
+        if self.root.is_some() || self.is_dirty() {
+            bail!("{}: bulk load into a tree that is not empty", envelope::kind_name(self.kind));
+        }
+        self.root = root;
+        self.height = height;
+        self.len = root.map_or(0, |r| r.count);
+        Ok(())
+    }
+
     pub fn node_extents(&self) -> Result<Vec<Extent>> {
         let mut out = Vec::new();
         if let Some(r) = self.root {
@@ -527,7 +763,7 @@ impl<V: Value> Tree<V> {
         let mut scratch = Vec::new();
         for i in 0..keys.len() {
             scratch.clear();
-            put_key(&mut scratch, keys[i] - if i > 0 { keys[i - 1] } else { 0 });
+            put_key_after(&mut scratch, if i > 0 { keys[i - 1] } else { 0 }, keys[i]);
             if level == 0 {
                 let p = if i > 0 { vals[i - 1] } else { V::zero() };
                 vals[i].put(&p, &mut scratch);
@@ -646,7 +882,6 @@ impl<V: Value> Tree<V> {
         }
         self.rebalance(level - 1, gen, &mut items, w, released)?;
         released.push(c.ext);
-        self.written(&items)?;
         let (keys, kids): (Vec<u128>, Vec<Child>) = items.into_iter().unzip();
         self.write_nodes(level, gen, &keys, &[], &kids, w)
     }
@@ -679,7 +914,6 @@ impl<V: Value> Tree<V> {
                 kids.extend_from_slice(&n.kids);
                 released.push(c.ext);
             }
-            self.written(&items[a..=b])?;
             let merged = self.write_nodes(level, gen, &keys, &vals, &kids, w)?;
             let n = merged.len();
             items.splice(a..=b, merged);
@@ -709,7 +943,6 @@ impl<V: Value> Tree<V> {
             }
         };
         while items.len() > 1 {
-            self.written(&items)?;
             let (keys, kids): (Vec<u128>, Vec<Child>) = items.into_iter().unzip();
             level += 1;
             items = self.write_nodes(level, gen, &keys, &[], &kids, w)?;
@@ -735,6 +968,154 @@ impl<V: Value> Tree<V> {
             w.release(e);
         }
         Ok(())
+    }
+}
+
+/// Writes a tree from entries that arrive in ascending key order, without
+/// holding them: leaves are cut at the target size as the entries come,
+/// encoded on the thread pool a batch at a time, and written in order; the
+/// inner levels are written at the end.
+pub struct BulkLoader<V: Value> {
+    kind: u8,
+    gen: u64,
+    leaf_target: usize,
+    inner_target: usize,
+    /// Entries not yet in a leaf.
+    buf: Vec<(u128, V)>,
+    last: Option<u128>,
+    /// First key and pointer of every leaf written.
+    leaves: Vec<(u128, Child)>,
+}
+
+impl<V: Value> BulkLoader<V> {
+    /// Entries buffered before their leaves are encoded.
+    const BATCH: usize = 1 << 16;
+
+    pub fn new(kind: u8, gen: u64) -> Self {
+        BulkLoader {
+            kind,
+            gen,
+            leaf_target: targets().0,
+            inner_target: targets().1,
+            buf: Vec::new(),
+            last: None,
+            leaves: Vec::new(),
+        }
+    }
+
+    #[cfg(test)]
+    pub fn with_targets(mut self, leaf: usize, inner: usize) -> Self {
+        self.leaf_target = leaf;
+        self.inner_target = inner;
+        self
+    }
+
+    pub fn push(&mut self, k: u128, v: V, w: &mut dyn NodeWriter) -> Result<()> {
+        if self.last.is_some_and(|l| k <= l) {
+            bail!("{}: bulk load keys not ascending", envelope::kind_name(self.kind));
+        }
+        self.last = Some(k);
+        self.buf.push((k, v));
+        if self.buf.len() >= Self::BATCH {
+            self.write_leaves(false, w)?;
+        }
+        Ok(())
+    }
+
+    /// Cut the buffer into leaves and write them; unless `all`, keep the
+    /// tail that does not fill a leaf.
+    fn write_leaves(&mut self, all: bool, w: &mut dyn NodeWriter) -> Result<()> {
+        use rayon::prelude::*;
+        let buf = &self.buf;
+        // The size of each entry depends only on the one before it.
+        let sizes: Vec<usize> = (0..buf.len())
+            .into_par_iter()
+            .map(|i| {
+                let mut b = Vec::new();
+                let (pk, pv) = if i == 0 { (0, V::zero()) } else { buf[i - 1] };
+                put_key_after(&mut b, pk, buf[i].0);
+                buf[i].1.put(&pv, &mut b);
+                b.len()
+            })
+            .collect();
+        let mut cuts = Vec::new();
+        let (mut start, mut size) = (0, 0);
+        for (i, &n) in sizes.iter().enumerate() {
+            if size + n > self.leaf_target && i > start {
+                cuts.push((start, i));
+                start = i;
+                size = 0;
+            }
+            size += n;
+        }
+        if all && start < buf.len() {
+            cuts.push((start, buf.len()));
+            start = buf.len();
+        }
+        let (kind, gen) = (self.kind, self.gen);
+        let nodes: Vec<(u128, u64, Vec<u8>)> = cuts
+            .par_iter()
+            .map(|&(a, b)| {
+                let node = Node {
+                    level: 0,
+                    gen,
+                    keys: buf[a..b].iter().map(|e| e.0).collect(),
+                    vals: buf[a..b].iter().map(|e| e.1).collect(),
+                    kids: Vec::new(),
+                };
+                (buf[a].0, (b - a) as u64, envelope::wrap(kind, &node.encode()))
+            })
+            .collect();
+        for (k, count, bytes) in nodes {
+            let ext = w.write(&bytes)?;
+            self.leaves.push((k, Child { ext, gen, count }));
+        }
+        self.buf.drain(..start);
+        Ok(())
+    }
+
+    /// Write what is left and the inner levels. Returns the root and the
+    /// height, for `Tree::install`.
+    pub fn finish(mut self, w: &mut dyn NodeWriter) -> Result<(Option<Child>, u8)> {
+        self.write_leaves(true, w)?;
+        let mut items = std::mem::take(&mut self.leaves);
+        if items.is_empty() {
+            return Ok((None, 0));
+        }
+        let mut level = 0u8;
+        while items.len() > 1 {
+            level += 1;
+            let mut next = Vec::new();
+            let mut start = 0;
+            // About 16 bytes an entry: fill inner nodes to the target.
+            let per = (self.inner_target / 16).max(2);
+            while start < items.len() {
+                let mut end = (start + per).min(items.len());
+                // No inner node of one child, unless it is the only one.
+                if items.len() - end == 1 {
+                    end += 1;
+                }
+                let node: Node<V> = Node {
+                    level,
+                    gen: self.gen,
+                    keys: items[start..end].iter().map(|e| e.0).collect(),
+                    vals: Vec::new(),
+                    kids: items[start..end].iter().map(|e| e.1).collect(),
+                };
+                let ext = w.write(&envelope::wrap(self.kind, &node.encode()))?;
+                next.push((
+                    items[start].0,
+                    Child {
+                        ext,
+                        gen: self.gen,
+                        count: node.count(),
+                    },
+                ));
+                start = end;
+            }
+            items = next;
+        }
+        Ok((Some(items[0].1), level + 1))
     }
 }
 
@@ -792,6 +1173,18 @@ mod tests {
         let all = t.range(0, u128::MAX).unwrap();
         let want: Vec<(u128, Extent)> = model.iter().map(|(k, v)| (*k, *v)).collect();
         assert_eq!(all, want);
+        // Floor and next, edits included, at keys, between them and past
+        // both ends.
+        let mut probes: Vec<u128> = vec![0, 1, u128::MAX - 1, u128::MAX];
+        for (i, &(k, _)) in want.iter().enumerate().step_by(7) {
+            probes.extend([k, k.saturating_sub(1), k + 1, k.wrapping_mul(31).wrapping_add(i as u128)]);
+        }
+        for p in probes {
+            let floor = model.range(..=p).next_back().map(|(k, v)| (*k, *v));
+            assert_eq!(t.floor(p).unwrap(), floor, "floor of {p}");
+            let next = if p == u128::MAX { None } else { model.range(p + 1..).next().map(|(k, v)| (*k, *v)) };
+            assert_eq!(t.next_after(p).unwrap(), next, "next after {p}");
+        }
         // Every live node is reachable and nothing reachable was released.
         if !t.is_dirty() {
             let mut nodes: Vec<u64> = t.node_extents().unwrap().iter().map(|e| e.off).collect();
@@ -901,6 +1294,43 @@ mod tests {
         run(9, LEAF_TARGET, INNER_TARGET, 2);
     }
 
+    /// A commit that shrinks the tree to a root with one child reads the
+    /// nodes it has just written, before they reach the file.
+    #[test]
+    fn shrinking_commit_reads_its_own_nodes() {
+        for keep in [1u128, 3, 40, 200] {
+            let dir = std::env::temp_dir().join(format!("mosaic-tree-shrink-{}-{keep}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let src = Arc::new(Source::create(&dir.join("t")).unwrap());
+            let mut mem = Mem { src: src.clone(), end: 0, live: HashMap::new(), held: Vec::new() };
+            let mut t: Tree<Extent> = Tree::empty(envelope::K_DIR_NODE, src.clone());
+            t.leaf_target = 64;
+            t.inner_target = 96;
+            let mut model = BTreeMap::new();
+            for k in 0..3000u128 {
+                let v = Extent { off: k as u64 * 32, len: 1 };
+                t.insert(k * 10, v).unwrap();
+                model.insert(k * 10, v);
+            }
+            t.commit(1, &mut mem).unwrap();
+            mem.flush();
+            assert!(t.root().1 >= 3);
+            // Keep `keep` keys at the end, and change one of them so that
+            // the leaf holding them is rewritten.
+            for k in 0..3000 - keep {
+                t.remove(k * 10).unwrap();
+                model.remove(&(k * 10));
+            }
+            let v = Extent { off: 7 * 32, len: 2 };
+            t.insert(2999 * 10, v).unwrap();
+            model.insert(2999 * 10, v);
+            t.commit(2, &mut mem).unwrap();
+            mem.flush();
+            check(&t, &model, &mem);
+            std::fs::remove_dir_all(&dir).ok();
+        }
+    }
+
     #[test]
     fn reused_space_is_detected() {
         let dir = std::env::temp_dir().join(format!("mosaic-tree-gen-{}", std::process::id()));
@@ -936,6 +1366,98 @@ mod tests {
         src.write_at(&envelope::wrap(envelope::K_DIR_NODE, &other.encode()), victim).unwrap();
         let err = r.range(0, u128::MAX).unwrap_err().to_string();
         assert!(err.contains("reused") || err.contains("checksum") || err.contains("outside"), "{err}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    fn random_tile(rng: &mut Rng) -> Tile {
+        let z = (rng.next() % 17) as u8;
+        let t = match rng.next() % 10 {
+            0 => Tile::ABSENT,
+            1 => Tile::homeless((rng.next() % (1 << 40)) as i64),
+            _ => {
+                let n = 1u64 << z;
+                Tile::new(z, (rng.next() % n) as u32, (rng.next() % n) as u32)
+            }
+        };
+        if rng.next() % 4 == 0 {
+            t.with_part((rng.next() % 70_000).min(65_535) as u16)
+        } else {
+            t
+        }
+    }
+
+    fn model_floor(m: &BTreeMap<u128, Tile>, k: u128) -> Option<(u128, Tile)> {
+        m.range(..=k).next_back().map(|(k, v)| (*k, *v))
+    }
+
+    /// Keys that cross the high half, tile values, a bulk load, `floor`
+    /// before and after edits and commits.
+    #[test]
+    fn bulk_load_and_floor_against_model() {
+        let dir = std::env::temp_dir().join(format!("mosaic-tree-bulk-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = Arc::new(Source::create(&dir.join("t")).unwrap());
+        let mut mem = Mem {
+            src: src.clone(),
+            end: 0,
+            live: HashMap::new(),
+            held: Vec::new(),
+        };
+        let mut rng = Rng(0x517c_c1b7_2722_0a95);
+        let key = |rng: &mut Rng| ((rng.next() % 4) as u128) << 64 | (rng.next() % 200_000) as u128;
+        let mut model: BTreeMap<u128, Tile> = BTreeMap::new();
+        for _ in 0..20_000 {
+            let k = key(&mut rng);
+            model.insert(k, random_tile(&mut rng));
+        }
+        model.insert(0, Tile::ROOT);
+        model.insert((u64::MAX as u128) << 64 | 77, Tile::ABSENT);
+        let mut b = BulkLoader::<Tile>::new(envelope::K_DIR_NODE, 1).with_targets(64, 96);
+        for (&k, &v) in &model {
+            b.push(k, v, &mut mem).unwrap();
+        }
+        assert!(b.push(5, Tile::ROOT, &mut mem).is_err());
+        let (root, h) = b.finish(&mut mem).unwrap();
+        mem.flush();
+        assert!(h >= 3, "height {h}");
+        let mut t: Tree<Tile> = Tree::empty(envelope::K_DIR_NODE, src.clone());
+        t.leaf_target = 64;
+        t.inner_target = 96;
+        t.install(root, h).unwrap();
+        assert_eq!(t.len(), model.len() as u64);
+        let all: Vec<(u128, Tile)> = model.iter().map(|(k, v)| (*k, *v)).collect();
+        assert_eq!(t.range(0, u128::MAX).unwrap(), all);
+        let probe = |t: &Tree<Tile>, model: &BTreeMap<u128, Tile>, rng: &mut Rng| {
+            for _ in 0..2000 {
+                let k = key(rng);
+                assert_eq!(t.floor(k).unwrap(), model_floor(model, k), "floor {k}");
+                let next = model.range(k + 1..).next().map(|(k, v)| (*k, *v));
+                assert_eq!(t.next_after(k).unwrap(), next, "next after {k}");
+            }
+        };
+        probe(&t, &model, &mut rng);
+        for round in 0..6u64 {
+            for _ in 0..3000 {
+                let k = key(&mut rng);
+                if rng.next() % 3 == 0 {
+                    assert_eq!(t.remove(k).unwrap(), model.remove(&k));
+                } else {
+                    let v = random_tile(&mut rng);
+                    assert_eq!(t.insert(k, v).unwrap(), model.insert(k, v));
+                }
+            }
+            // With the edits in the overlay, then committed and reopened.
+            probe(&t, &model, &mut rng);
+            t.commit(round + 2, &mut mem).unwrap();
+            mem.flush();
+            let (root, h) = t.root();
+            t = Tree::open(envelope::K_DIR_NODE, src.clone(), root, h).unwrap();
+            t.leaf_target = 64;
+            t.inner_target = 96;
+            probe(&t, &model, &mut rng);
+            let all: Vec<(u128, Tile)> = model.iter().map(|(k, v)| (*k, *v)).collect();
+            assert_eq!(t.range(0, u128::MAX).unwrap(), all);
+        }
         std::fs::remove_dir_all(&dir).ok();
     }
 }

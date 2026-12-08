@@ -3,17 +3,16 @@
 //! Elements are found through the ID maps. What makes inline geometry
 //! updatable is the reverse direction: when a node moves, the ways that use
 //! it must be rewritten, and when a way's geometry changes, so must the
-//! relations that have it as a member. No reverse index is stored. A way's
-//! bounding box contains each of its nodes, so every way that uses a node is
-//! homed in one of at most four tiles per zoom level around the node's old
-//! position; the same holds for relations and their members. The blocks of
-//! those tiles are scanned (only their ref or member columns are inflated)
-//! and the hits are patched.
+//! relations that have it as a member. A way's bounding box contains each
+//! of its nodes, so every way that uses a node is homed in one of at most
+//! four tiles per zoom level around the node's old position: the blocks of
+//! those tiles are scanned (only their ref column is inflated) and the hits
+//! are patched. Relations are found through the file's reference tree,
+//! which lists every member of every relation.
 //!
-//! The spatial search cannot find a reference that has no coordinates: a way
-//! node or relation member that is not in the file. Those are listed in the
-//! file's table of dangling references and looked up there when the element
-//! arrives.
+//! The spatial search cannot find a way node that is not in the file; the
+//! reference tree lists those too, and they are looked up there when the
+//! node arrives.
 //!
 //! A change is applied unless the file holds a newer version of the element
 //! (version, then timestamp), which is the rule `osmium apply-changes`
@@ -27,11 +26,11 @@
 //! quadrant instead. That keeps a split local to the block that grew.
 
 use crate::batch::{first_valid, Batch, Intern, Meta, MEMBER_NODE, MEMBER_REL, MEMBER_WAY};
-use crate::block::{Decoder, Encoder, M_ALL, M_R, M_REFS, M_W};
+use crate::block::{Decoder, Encoder, M_ALL, M_REFS, M_W};
 use crate::build::{cut_pieces, encode_items, item_id, items_of_rows, split_tree, Item};
 use crate::osc::{self, Change};
 use crate::rings;
-use crate::store::{Store, NODE, REL, WAY};
+use crate::store::{ref_key, Store, NODE, REL, WAY};
 use crate::tile::{homes_containing, Tile, NO_COORD, ZMAX};
 use anyhow::{bail, Context, Result};
 use rayon::prelude::*;
@@ -394,7 +393,7 @@ impl<'a> Applier<'a> {
         let span = b.w_ref[row as usize].range();
         for i in span {
             if b.wr_lon[i] == NO_COORD {
-                self.store.dangling_remove(NODE, b.wr_id[i], WAY, id);
+                self.store.ref_remove(NODE, b.wr_id[i], WAY, id)?;
             }
         }
         blk.remove(WAY, id);
@@ -475,7 +474,7 @@ impl<'a> Applier<'a> {
         for i in 0..c.refs.len() {
             self.scratch.push_way_ref(c.refs[i], lons[i], lats[i]);
             if lons[i] == NO_COORD {
-                self.store.dangling_insert(NODE, c.refs[i], WAY, c.id);
+                self.store.ref_insert(NODE, c.refs[i], WAY, c.id)?;
             }
         }
         let root = self.place(self.scratch.way_home(0), old.map(|o| o.0))?;
@@ -565,13 +564,14 @@ impl<'a> Applier<'a> {
             hits.extend(v);
         }
         // By the table: ways that were waiting for a node.
-        let waiting: Vec<i64> = self
-            .geom_nodes
-            .iter()
-            .flat_map(|&n| self.store.referrers_of(NODE, n))
-            .filter(|&(ty, id)| ty == WAY && !self.way_now.contains_key(&id))
-            .map(|(_, id)| id)
-            .collect();
+        let mut waiting: Vec<i64> = Vec::new();
+        for &n in &self.geom_nodes {
+            for (ty, id) in self.store.referrers_of(NODE, n)? {
+                if ty == WAY && !self.way_now.contains_key(&id) {
+                    waiting.push(id);
+                }
+            }
+        }
         for id in waiting {
             if let Some((root, _)) = self.locate(WAY, id)? {
                 hits.insert((root, id));
@@ -597,12 +597,12 @@ impl<'a> Applier<'a> {
                         Some((x, y)) => {
                             blk.batch.wr_lon[i] = *x;
                             blk.batch.wr_lat[i] = *y;
-                            self.store.dangling_remove(NODE, n, WAY, id);
+                            self.store.ref_remove(NODE, n, WAY, id)?;
                         }
                         None => {
                             blk.batch.wr_lon[i] = NO_COORD;
                             blk.batch.wr_lat[i] = NO_COORD;
-                            self.store.dangling_insert(NODE, n, WAY, id);
+                            self.store.ref_insert(NODE, n, WAY, id)?;
                         }
                     }
                 }
@@ -647,31 +647,33 @@ impl<'a> Applier<'a> {
 
     // ---- relations ---------------------------------------------------------
 
-    /// Take a relation's row out of its block and drop what the tables hold
-    /// about its members.
-    fn unlink_rel(&mut self, id: i64, root: Tile, row: u32) -> Result<()> {
+    /// Take a relation's row out of its block. Returns the reference keys
+    /// of its members, which stay in the reference tree until `store_rel`
+    /// or a delete settles them.
+    fn unlink_rel(&mut self, id: i64, root: Tile, row: u32) -> Result<Vec<u128>> {
         let blk = self.blocks.get_mut(&root).context("block cache")?;
-        let b = &blk.batch;
-        for m in b.r_mem[row as usize].range() {
-            match b.m_type[m] {
-                MEMBER_REL => self.store.relrel_remove(b.m_ref[m], id),
-                ty => self.store.dangling_remove(ty as usize, b.m_ref[m], REL, id),
-            }
-        }
+        let keys = member_keys(&blk.batch, row, id)?;
         blk.remove(REL, id);
-        Ok(())
+        Ok(keys)
     }
 
-    /// Finish the relation in the scratch batch (tables, rings) and store
-    /// it.
-    fn store_rel(&mut self, old_root: Option<Tile>) -> Result<()> {
+    /// Finish the relation in the scratch batch (references, rings) and
+    /// store it. `was` are the reference keys of the version it replaces:
+    /// only the difference is written.
+    fn store_rel(&mut self, old_root: Option<Tile>, was: Vec<u128>) -> Result<()> {
         let id = self.scratch.r_id[0];
-        for m in self.scratch.r_mem[0].range() {
-            let (ty, mid) = (self.scratch.m_type[m], self.scratch.m_ref[m]);
-            if ty == MEMBER_REL {
-                self.store.relrel_insert(mid, id);
-            } else if !self.scratch.member_has_geom(m) {
-                self.store.dangling_insert(ty as usize, mid, REL, id);
+        let now = member_keys(&self.scratch, 0, id)?;
+        let (mut i, mut j) = (0, 0);
+        while i < was.len() || j < now.len() {
+            if j == now.len() || (i < was.len() && was[i] < now[j]) {
+                self.store.refs.remove(was[i])?;
+                i += 1;
+            } else if i == was.len() || now[j] < was[i] {
+                self.store.refs.insert(now[j], ())?;
+                j += 1;
+            } else {
+                i += 1;
+                j += 1;
             }
         }
         if rings::is_area_relation(&self.scratch, 0) {
@@ -728,7 +730,9 @@ impl<'a> Applier<'a> {
         self.own_rels.insert(c.id);
         if c.delete {
             if let Some((root, row)) = old {
-                self.unlink_rel(c.id, root, row)?;
+                for k in self.unlink_rel(c.id, root, row)? {
+                    self.store.refs.remove(k)?;
+                }
             }
             self.store.sb.counts[REL] -= 1;
             return Ok(());
@@ -753,10 +757,13 @@ impl<'a> Applier<'a> {
         for (ty, id, _) in &c.members {
             geoms.push(self.member_geom(*ty, *id, &known)?);
         }
-        match old {
+        let was = match old {
             Some((root, row)) => self.unlink_rel(c.id, root, row)?,
-            None => self.store.sb.counts[REL] += 1,
-        }
+            None => {
+                self.store.sb.counts[REL] += 1;
+                Vec::new()
+            }
+        };
         self.scratch.clear();
         let meta = self.meta(c);
         self.scratch.push_rel(c.id, meta);
@@ -772,7 +779,7 @@ impl<'a> Applier<'a> {
                 self.scratch.push_member_coord(g.0[i], g.1[i]);
             }
         }
-        self.store_rel(old.map(|o| o.0))
+        self.store_rel(old.map(|o| o.0), was)
     }
 
     /// Rebuild a relation whose member geometry is out of date.
@@ -820,80 +827,28 @@ impl<'a> Applier<'a> {
             }
         }
         self.scratch = scratch;
-        self.unlink_rel(id, root, row)?;
+        let was = self.unlink_rel(id, root, row)?;
         self.stats.rels_patched += 1;
-        self.store_rel(Some(root))
+        self.store_rel(Some(root), was)
     }
 
     /// Relations, outside this diff's own relation changes, that carry the
     /// geometry of a node or way whose geometry changed.
     fn patch_rels(&mut self) -> Result<()> {
         let mut hits: HashSet<(Tile, i64)> = HashSet::new();
-        let roots = self.roots_around(self.node_was.values().chain(self.way_was.values()).copied())?;
-        let (nodes, ways, own) = (&self.geom_nodes, &self.geom_ways, &self.own_rels);
-        let wanted = |b: &Batch, row: u32| {
-            b.r_mem[row as usize].range().any(|m| match b.m_type[m] {
-                MEMBER_WAY => ways.contains(&b.m_ref[m]),
-                MEMBER_NODE => nodes.contains(&b.m_ref[m]),
-                _ => false,
-            })
-        };
-        let mut cold: Vec<Tile> = Vec::new();
-        for root in roots {
-            match self.blocks.get(&root) {
-                Some(b) => {
-                    for &row in &b.rows[REL] {
-                        let id = b.batch.r_id[row as usize];
-                        if !own.contains(&id) && wanted(&b.batch, row) {
-                            hits.insert((root, id));
-                        }
-                    }
-                }
-                None => cold.push(root),
-            }
-        }
-        self.stats.blocks_scanned += cold.len() as u64;
-        let store = &*self.store;
-        let found: Vec<Result<(u64, Vec<(Tile, i64)>)>> = cold
-            .par_iter()
-            .map_init(
-                || (Decoder::new(), Batch::new()),
-                |(dec, b), &root| {
-                    let Some(ext) = store.dir.get(root)? else {
-                        return Ok((0, Vec::new()));
-                    };
-                    let dec = dec.as_mut().map_err(|e| anyhow::anyhow!("{e}"))?;
-                    b.clear();
-                    dec.decode(&store.block(root, ext)?, M_R, b)?;
-                    let mut v = Vec::new();
-                    for row in 0..b.r_id.len() as u32 {
-                        let id = b.r_id[row as usize];
-                        if !own.contains(&id) && wanted(b, row) {
-                            v.push((root, id));
-                        }
-                    }
-                    Ok((ext.len as u64, v))
-                },
-            )
-            .collect();
-        for f in found {
-            let (bytes, v) = f?;
-            self.stats.bytes_scanned += bytes;
-            hits.extend(v);
-        }
-        // By the table: relations that were waiting for a member.
-        let mut waiting: Vec<i64> = Vec::new();
+        let mut ids: Vec<i64> = Vec::new();
         for (ty, set) in [(NODE, &self.geom_nodes), (WAY, &self.geom_ways)] {
             for &m in set {
-                waiting.extend(
-                    self.store
-                        .referrers_of(ty, m)
-                        .filter(|&(rt, id)| rt == REL && !self.own_rels.contains(&id))
-                        .map(|(_, id)| id),
-                );
+                for (rt, id) in self.store.referrers_of(ty, m)? {
+                    if rt == REL && !self.own_rels.contains(&id) {
+                        ids.push(id);
+                    }
+                }
             }
         }
-        for id in waiting {
+        ids.sort_unstable();
+        ids.dedup();
+        for id in ids {
             if let Some((root, _)) = self.locate(REL, id)? {
                 hits.insert((root, id));
             }
@@ -1049,7 +1004,6 @@ impl<'a> Applier<'a> {
             self.store.sb.repl_ts = self.store.sb.repl_ts.max(ts);
         }
         self.store.commit()?;
-        self.store.idmap_trim_cache();
         let t5 = Instant::now();
 
         self.node_now.clear();
@@ -1069,4 +1023,16 @@ impl<'a> Applier<'a> {
         self.stats.t_commit += (t5 - t4).as_secs_f64();
         Ok(())
     }
+}
+
+/// The reference keys of the members of relation `id` in row `row`, sorted,
+/// without repeats.
+fn member_keys(b: &Batch, row: u32, id: i64) -> Result<Vec<u128>> {
+    let mut v = b.r_mem[row as usize]
+        .range()
+        .map(|m| ref_key(b.m_type[m] as usize, b.m_ref[m], REL, id))
+        .collect::<Result<Vec<u128>>>()?;
+    v.sort_unstable();
+    v.dedup();
+    Ok(v)
 }

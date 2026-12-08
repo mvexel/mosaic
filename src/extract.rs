@@ -225,7 +225,7 @@ pub fn extract(store: &mut Store, bbox: &BBox, sink: &PbfSink) -> Result<Extract
     let mut dec = Decoder::new()?;
     let mut b = Batch::new();
     while let Some(child) = queue.pop() {
-        let parents: Vec<i64> = store.parents_of(child).collect();
+        let parents: Vec<i64> = store.parents_of(child)?;
         for p in parents {
             if !selected_rels.insert(p) {
                 continue;

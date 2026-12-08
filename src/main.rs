@@ -531,8 +531,8 @@ fn main() -> Result<()> {
                 store.sb.target_weight
             );
             println!(
-                "tables: {} dangling references, {} relation pairs; space: {} extents, {:.1} MiB in use, {:.1} MiB free, {:.1} MiB slack in allocation units",
-                rep.dangling, rep.relrel, rep.live_extents,
+                "references: {}; space: {} extents, {:.1} MiB in use, {:.1} MiB free, {:.1} MiB slack in allocation units",
+                rep.refs, rep.live_extents,
                 util::mib(rep.live_bytes), util::mib(rep.free_bytes), util::mib(rep.slack_bytes)
             );
             println!(
@@ -714,11 +714,10 @@ fn stats(store: &store::Store) -> Result<()> {
         );
     }
     println!(
-        "free: {:.1} MiB in {} extents; tables: {} dangling references, {} relation pairs",
+        "free: {:.1} MiB in {} extents; {} references",
         util::mib(store.alloc.free_units() * store::UNIT),
         store.alloc.free_extents(),
-        store.dangling.len(),
-        store.relrel.len()
+        store.refs.len()
     );
     Ok(())
 }

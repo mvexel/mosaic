@@ -234,6 +234,16 @@ Status:
   and extract times, per-commit bytes (1.85 MiB of metadata) and commit
   time (31 ms). Crash test: four scenarios (fresh journal, append, segment
   rollover, condense), every write a crash point, all recovered.
+- Phase 4: done. The gate on the US (24 hourly diffs against phase 3):
+  metadata per commit 2.5 MiB to 0.64 MiB (ID map 679 to 141 KiB, the
+  rest 1854 to 496 KiB), relation step 58 to 40 ms, commit 28 to 22 ms,
+  wall per diff 0.37 to 0.34 s; the file 1.2% larger (ID map trees
+  1.21 GiB against 1.00 GiB of pages), build 317 to 334 s. The reference
+  tree holds 14.6 M entries in 40 MiB (2.8 bytes each), so `refs_zmax`
+  stays 16: every relation is indexed. Leaf targets of 1, 2 and 4 KiB give
+  ID map and other metadata per commit of 90 + 409, 141 + 496 and
+  229 + 687 KiB and files of 21.17, 21.00 and 20.94 GiB, at the same
+  speed: the defaults stay 2 KiB leaves and 4 KiB inner nodes.
 
 1. Superblock v1, feature bits, extent envelope, block v2 with checksums,
    `NO_METADATA`, limits enforced at build. Determinism fixes and the
