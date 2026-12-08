@@ -501,20 +501,19 @@ pub fn digest_pbf(path: &Path, list: bool) -> Result<(Digest, Vec<(u8, i64, u128
                 v.push((ty as u8, id, h));
             }
         };
-        for g in block.groups() {
-            for n in g.dense_nodes() {
-                match n.info() {
-                    Some(i) => c.start(
-                        0,
-                        n.id(),
-                        i.version() as u32,
-                        (i.milli_timestamp() / 1000) as u32,
-                        i.changeset() as u32,
-                        i.uid() as u32,
-                        i.user().unwrap_or("").as_bytes(),
-                    ),
-                    None => c.start(0, n.id(), 0, 0, 0, 0, b""),
-                }
+        for (gi, g) in block.groups().enumerate() {
+            let mut dense = crate::pbf::DenseMeta::new(block, gi);
+            for (k, n) in g.dense_nodes().enumerate() {
+                let i = dense.get(k, n.info())?;
+                c.start(
+                    0,
+                    n.id(),
+                    i.version as u32,
+                    (i.milli / 1000) as u32,
+                    i.changeset as u32,
+                    i.uid as u32,
+                    i.user.as_bytes(),
+                );
                 c.u32(n.tags().count() as u32);
                 for (k, v) in n.tags() {
                     c.bytes(k.as_bytes());

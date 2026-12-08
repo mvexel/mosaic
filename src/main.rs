@@ -52,7 +52,10 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
-    /// Convert a sorted PBF.
+    /// Convert a PBF sorted by type and ID, as planet files and osmium
+    /// output are. Input out of order, with an element twice, or with IDs
+    /// that cannot be stored is refused. An existing output is replaced
+    /// only if it is a Mosaic file that no one reads or writes.
     Build {
         input: PathBuf,
         output: PathBuf,

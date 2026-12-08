@@ -15,14 +15,20 @@
 use crate::util::as_bytes;
 use anyhow::{bail, Context, Result};
 use memmap2::Mmap;
-use std::fs::File;
+use std::fs::{File, OpenOptions};
 use std::io::{BufWriter, Write};
-use std::path::{Path, PathBuf};
+use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// IDs per chunk of a `RankSet`, as a power of two.
 const CHUNK_BITS: u32 = 16;
 /// A chunk with more IDs than this is a bitmap.
 const LIST_MAX: usize = 4096;
+
+/// Chunk numbers below this are found by direct index, 4 bytes per chunk
+/// number up to the highest in use: at most 64 MiB, for IDs below 2^40.
+/// Chunks above it (rare, very large IDs) are found by binary search.
+const DIRECT_CHUNKS: u64 = 1 << 24;
 
 /// A set of non-negative IDs, filled in ascending order, that answers the
 /// rank of a member: how many members are smaller. Chunks of 2^16 IDs are
@@ -32,6 +38,9 @@ const LIST_MAX: usize = 4096;
 pub struct RankSet {
     /// Per chunk number: its position in `chunks` plus one, or zero.
     index: Vec<u32>,
+    /// Chunk number and position in `chunks` of the chunks numbered
+    /// `DIRECT_CHUNKS` and above, ascending.
+    far: Vec<(u64, u32)>,
     chunks: Vec<Chunk>,
     /// The chunk being filled.
     cur: u64,
@@ -85,22 +94,51 @@ impl RankSet {
         } else {
             Body::List(self.low.as_slice().into())
         };
-        let c = self.cur as usize;
-        if self.index.len() <= c {
-            self.index.resize(c + 1, 0);
-        }
         self.chunks.push(Chunk { base, body });
-        self.index[c] = self.chunks.len() as u32;
+        let slot = self.chunks.len() as u32;
+        if self.cur < DIRECT_CHUNKS {
+            let c = self.cur as usize;
+            if self.index.len() <= c {
+                self.index.resize(c + 1, 0);
+            }
+            self.index[c] = slot;
+        } else {
+            self.far.push((self.cur, slot));
+        }
         self.low.clear();
     }
 
     #[inline]
-    pub fn rank(&self, id: i64) -> Option<u64> {
+    fn chunk(&self, id: i64) -> Option<&Chunk> {
         if id < 0 {
             return None;
         }
-        let slot = *self.index.get((id as u64 >> CHUNK_BITS) as usize)?;
-        let chunk = self.chunks.get((slot as usize).checked_sub(1)?)?;
+        let c = id as u64 >> CHUNK_BITS;
+        let slot = if c < DIRECT_CHUNKS {
+            *self.index.get(c as usize)?
+        } else {
+            let i = self.far.binary_search_by_key(&c, |f| f.0).ok()?;
+            self.far[i].1
+        };
+        self.chunks.get((slot as usize).checked_sub(1)?)
+    }
+
+    /// Whether the set holds `id`.
+    #[inline]
+    pub fn contains(&self, id: i64) -> bool {
+        let Some(chunk) = self.chunk(id) else {
+            return false;
+        };
+        let low = id as u16;
+        match &chunk.body {
+            Body::List(l) => l.binary_search(&low).is_ok(),
+            Body::Bits(words, _) => words[(low >> 6) as usize] & (1u64 << (low & 63)) != 0,
+        }
+    }
+
+    #[inline]
+    pub fn rank(&self, id: i64) -> Option<u64> {
+        let chunk = self.chunk(id)?;
         let low = id as u16;
         match &chunk.body {
             Body::List(l) => l.binary_search(&low).ok().map(|i| chunk.base + i as u64),
@@ -130,26 +168,43 @@ impl RankSet {
                 Body::Bits(w, b) => w.len() * 8 + b.len() * 2,
             })
             .sum();
-        (bodies + self.chunks.len() * std::mem::size_of::<Chunk>() + self.index.len() * 4) as u64
+        (bodies + self.chunks.len() * std::mem::size_of::<Chunk>() + self.index.len() * 4 + self.far.len() * 16)
+            as u64
     }
 }
 
 pub struct NodeIndexWriter {
     set: RankSet,
     xy: BufWriter<File>,
-    xy_path: PathBuf,
+    /// The coordinate file, reachable through this handle only.
+    file: File,
     pub count: u64,
     last: i64,
     pub sorted: bool,
 }
 
 impl NodeIndexWriter {
+    /// The coordinate file is named for the process and removed at once, so
+    /// that builds that share a directory do not meet and a build that is
+    /// killed leaves nothing behind.
     pub fn create(dir: &Path) -> Result<Self> {
-        let xy_path = dir.join("node-xy.tmp");
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let path = dir.join(format!(
+            "mosaic-node-xy-{}-{}.tmp",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .with_context(|| format!("create {}", path.display()))?;
+        std::fs::remove_file(&path).ok();
         Ok(NodeIndexWriter {
             set: RankSet::default(),
-            xy: BufWriter::with_capacity(1 << 20, File::create(&xy_path).context("node index")?),
-            xy_path,
+            xy: BufWriter::with_capacity(1 << 20, file.try_clone().context("node index")?),
+            file,
             count: 0,
             last: -1,
             sorted: true,
@@ -185,13 +240,10 @@ impl NodeIndexWriter {
         let xy = if n == 0 {
             None
         } else {
-            let f = File::open(&self.xy_path).context("node index open")?;
-            // SAFETY: the file is private to this process and not modified
-            // after this point.
-            Some(unsafe { Mmap::map(&f) }.context("node index mmap")?)
+            // SAFETY: the file has no name and is not modified after this
+            // point.
+            Some(unsafe { Mmap::map(&self.file) }.context("node index mmap")?)
         };
-        // The file stays reachable through the mapping only.
-        std::fs::remove_file(&self.xy_path).ok();
         Ok(NodeIndex {
             set: self.set,
             xy,
@@ -259,31 +311,27 @@ impl WayGeoms {
     }
 }
 
-/// Set of element IDs as a bitmap.
+/// Set of element IDs. Its size follows the number of IDs, not the
+/// largest.
 #[derive(Default)]
 pub struct IdSet {
-    bits: Vec<u64>,
+    set: RankSet,
 }
 
 impl IdSet {
-    pub fn from_ids(ids: impl Iterator<Item = i64> + Clone) -> IdSet {
-        let max = ids.clone().max().unwrap_or(-1);
-        let mut bits = vec![0u64; if max < 0 { 0 } else { (max as usize >> 6) + 1 }];
-        for id in ids {
-            if id >= 0 {
-                bits[id as usize >> 6] |= 1 << (id & 63);
-            }
+    /// The set of the given IDs, which ascend strictly and are not negative.
+    pub fn from_sorted(ids: &[i64]) -> IdSet {
+        let mut set = RankSet::default();
+        for &id in ids {
+            set.push(id as u64);
         }
-        IdSet { bits }
+        set.seal();
+        IdSet { set }
     }
 
     #[inline]
     pub fn contains(&self, id: i64) -> bool {
-        id >= 0
-            && self
-                .bits
-                .get(id as usize >> 6)
-                .is_some_and(|w| w & (1 << (id & 63)) != 0)
+        self.set.contains(id)
     }
 }
 
