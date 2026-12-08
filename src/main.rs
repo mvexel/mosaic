@@ -529,12 +529,12 @@ fn main() -> Result<()> {
                 util::mib(st.bytes_candidates)
             );
             println!(
-                "extract ({}): open {t_open:.2} s, select {:.2} s, write {:.2} s; {:.2} s cpu, peak RSS {:.0} MiB",
-                strategy.name(),
+                "extract: open {t_open:.2} s, select {:.2} s, write {:.2} s; {:.2} s cpu, peak RSS {:.0} MiB; strategy {}",
                 t_select - t_open,
                 t0.elapsed().as_secs_f64() - t_select,
                 util::cpu_seconds() - cpu0,
-                util::peak_rss_mib()
+                util::peak_rss_mib(),
+                strategy.name()
             );
         }
         Cmd::Apply {

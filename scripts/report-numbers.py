@@ -154,7 +154,8 @@ def ratios(med, a, b):
 def extracts(text):
     out = []
     for m in re.finditer(
-            r"^== (\S+) +bbox \S+\nmosaic: ([\d.]+) s wall, ([\d.]+)\+([\d.]+) s cpu, (\d+) KiB RSS\n"
+            r"^== (\S+) +(?:bbox )?\S+.*\n"
+            r"mosaic: ([\d.]+) s wall, ([\d.]+)\+([\d.]+) s cpu, (\d+) KiB RSS\n(?:polygon:.*\n)?"
             r"wrote \[(\d+), (\d+), (\d+)\] elements\n"
             r"read ([\d.]+) MiB of ([\d.]+) MiB \(([\d.]+)%\), output ([\d.]+) MiB.*\n"
             r"extract: open ([\d.]+) s, select ([\d.]+) s, write ([\d.]+) s.*\n"

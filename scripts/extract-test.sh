@@ -8,14 +8,15 @@
 # and a third of California.
 #
 # Environment:
-#   STRATEGIES   strategies to run (default: "simple complete_ways smart")
+#   STRATEGIES   strategies to run (default: complete_ways; all three:
+#                "simple complete_ways smart")
 #   OPTIONS      -S options for smart, space-separated (default: none)
 #   KEEP=1       keep the output files
 #   GNU_TIME     GNU time (default /usr/bin/time)
 set -euo pipefail
 M=$1; FILE=$2; PBF=$3; OUT=$4; shift 4
 TIME=${GNU_TIME:-/usr/bin/time}
-STRATEGIES=${STRATEGIES:-simple complete_ways smart}
+STRATEGIES=${STRATEGIES:-complete_ways}
 mkdir -p "$OUT"
 run() {
   local name=$1 area=$2 strategy=$3
