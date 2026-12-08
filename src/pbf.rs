@@ -976,7 +976,7 @@ mod tests {
     #[test]
     fn zstd_and_lz4_blobs() {
         let b = three(&[(1, vec![4, 5, 6])]);
-        let want = nodes(&write(&dir("zstd"), "raw.pbf", &plain(&[b.clone()])));
+        let want = nodes(&write(&dir("zstd"), "raw.pbf", &plain(std::slice::from_ref(&b))));
         for (name, f) in [("zstd", zstd as fn(&[u8]) -> Vec<u8>), ("lz4", lz4)] {
             let p = write(&dir("zstd"), name, &file(&[("OSMHeader", f(&header())), ("OSMData", f(&b))]));
             assert_eq!(nodes(&p), want, "{name}");

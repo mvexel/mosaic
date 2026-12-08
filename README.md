@@ -22,7 +22,10 @@ zstd is built from bundled C sources, so a C compiler is needed.
 ## Commands
 
 ```bash
-# Convert a PBF (sorted by type and ID) to a Mosaic file.
+# Convert a PBF (sorted by type and ID) to a Mosaic file. Blobs may be raw
+# or compressed with zlib, lz4 or zstd. Input out of order, with an element
+# twice, or with IDs below 0 or from 2^62 on is refused, and so is an
+# output that is not a Mosaic file or that another process uses.
 mosaic build input.osm.pbf out.mosaic [--tmp DIR] [--block-weight N]
 
 # Write every element back to a sorted PBF.

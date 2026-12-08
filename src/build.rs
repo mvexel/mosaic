@@ -104,6 +104,21 @@ fn meta_of(w: &mut Worker, i: usize, ty: u8, id: i64, info: &Info) -> Result<Met
             crate::pbf::type_name(ty)
         );
     }
+    // Timestamps and changesets are stored as 32-bit unsigned numbers.
+    if info.milli < 0 || info.milli / 1000 > u32::MAX as i64 {
+        bail!(
+            "{} {id}: timestamp {} s is not between 1970 and 2106",
+            crate::pbf::type_name(ty),
+            info.milli / 1000
+        );
+    }
+    if !(0..=u32::MAX as i64).contains(&info.changeset) {
+        bail!(
+            "{} {id}: changeset {} is not between 0 and 2^32 - 1",
+            crate::pbf::type_name(ty),
+            info.changeset
+        );
+    }
     Ok(Meta {
         version: info.version as u32,
         ts: (info.milli / 1000) as u32,
@@ -701,12 +716,17 @@ fn build_partition(
 }
 
 /// Refuse an output that cannot or should not be replaced, before any work
-/// is done: the input itself, a file that is not a Mosaic file (nor what an
-/// interrupted build leaves), or a file that is being read or written.
-/// `Store::create` checks readers and writers again when it replaces it.
+/// is done: one in a directory that does not exist, the input itself, a
+/// file that is not a Mosaic file (nor what an interrupted build leaves),
+/// or a file that is being read or written. `Store::create` checks readers
+/// and writers again when it replaces it.
 pub fn check_output(input: &Path, output: &Path) -> Result<()> {
     use std::os::unix::fs::{FileExt, MetadataExt};
     let Ok(out) = std::fs::metadata(output) else {
+        let dir = output.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+        if !dir.is_dir() {
+            bail!("{}: the directory {} does not exist", output.display(), dir.display());
+        }
         return Ok(());
     };
     let inp = std::fs::metadata(input).with_context(|| format!("open {}", input.display()))?;
@@ -1169,6 +1189,9 @@ mod tests {
             ("lat", vec![dense(&[(1, 0, 900_000_001)], &[])], "out of range"),
             ("lon", vec![dense(&[(1, -1_800_000_001, 0)], &[])], "out of range"),
             ("deleted", vec![dense(&[(1, 0, 0), (2, 0, 0)], &[(1, vec![1, 2]), (6, vec![1, 0])])], "marked deleted"),
+            ("old-time", vec![dense(&[(1, 0, 0)], &[(1, vec![1]), (2, vec![-1000])])], "timestamp -1000 s"),
+            ("late-time", vec![dense(&[(1, 0, 0)], &[(1, vec![1]), (2, vec![1 << 32])])], "2106"),
+            ("changeset", vec![dense(&[(1, 0, 0)], &[(1, vec![1]), (3, vec![1 << 32])])], "changeset 4294967296"),
         ];
         for (name, blocks, want) in cases {
             let (out, r) = try_build(&dir, name, &blocks);
@@ -1274,8 +1297,16 @@ mod tests {
         assert!(e.contains("being read"), "{e}");
         assert_eq!(std::fs::read(&out).unwrap(), before);
         drop(reader);
+        let writer = Store::open(&out, true).unwrap();
+        let e = format!("{:#}", build(&input, &out, &o).unwrap_err());
+        assert!(e.contains("being written"), "{e}");
+        assert_eq!(std::fs::read(&out).unwrap(), before);
+        drop(writer);
         build(&input, &out, &o).unwrap();
         check_file(&out, &input);
+
+        let e = format!("{:#}", build(&input, &dir.join("no/such/dir/out.mosaic"), &o).unwrap_err());
+        assert!(e.contains("does not exist"), "{e}");
         std::fs::remove_dir_all(&dir).ok();
     }
 
