@@ -261,7 +261,7 @@ impl Workers {
         let i = rayon::current_thread_index().map(|i| i % n).unwrap_or(n);
         self.workers[i]
             .lock()
-            .map_err(|_| anyhow::anyhow!("worker lock"))
+            .map_err(|_| anyhow::anyhow!("worker lock: the worker failed on an earlier block"))
     }
 
     pub fn flush_all(&self, spill: &Spill) -> Result<()> {
