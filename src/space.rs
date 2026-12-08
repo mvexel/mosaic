@@ -390,7 +390,7 @@ pub fn parse_segment_header(b: &[u8]) -> Result<(u64, u32, u32)> {
     ensure!(b[0] == K_SEGMENT, "free-space journal: not a journal segment");
     let s = u64::from_le_bytes(b[24..32].try_into()?);
     // The fuzz targets cannot forge checksums; they test what lies behind.
-    ensure!(cfg!(fuzzing) || s == xxh3_64(&b[..24]), "free-space journal: segment header checksum mismatch");
+    ensure!(crate::util::skip_sums() || s == xxh3_64(&b[..24]), "free-space journal: segment header checksum mismatch");
     Ok((
         u64::from_le_bytes(b[8..16].try_into()?),
         u32::from_le_bytes(b[16..20].try_into()?),
@@ -418,7 +418,7 @@ pub fn records(b: &[u8]) -> Result<Vec<&[u8]>> {
         let end = at + 4 + n;
         ensure!(end + 8 <= b.len(), "free-space journal: record truncated");
         let s = u64::from_le_bytes(b[end..end + 8].try_into()?);
-        ensure!(cfg!(fuzzing) || s == xxh3_64(&b[at..end]), "free-space journal: record checksum mismatch");
+        ensure!(crate::util::skip_sums() || s == xxh3_64(&b[at..end]), "free-space journal: record checksum mismatch");
         v.push(&b[at + 4..end]);
         at = end + 8;
     }

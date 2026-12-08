@@ -357,3 +357,80 @@ fn read_only_directories() {
     chmod(&data, 0o755);
     std::fs::remove_dir_all(&dir).ok();
 }
+
+/// Names in a directory, sorted.
+fn names(dir: &Path) -> Vec<String> {
+    let mut v: Vec<String> = std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+    v.sort();
+    v
+}
+
+/// Found by review: `Store::create` truncated a file that was there before
+/// anything was written, so a build that failed destroyed it. Now the new
+/// file is written under a temporary name and the first commit renames it
+/// into place; until then the old file is as it was, and a store dropped
+/// before its first commit removes what it wrote.
+#[test]
+fn create_replaces_a_file_at_its_first_commit() {
+    let dir = scratch("replace");
+    let path = dir.join("t.mosaic");
+    let mut w = Store::create(&path, 65536).unwrap();
+    churn(&mut w, 0);
+    drop(w);
+    let old = std::fs::read(&path).unwrap();
+
+    let mut w = Store::create(&path, 65536).unwrap();
+    let e = w.write_new(b"a block that is never committed", 0).unwrap();
+    w.dir.set(Tile::new(12, 1, 1), e).unwrap();
+    assert_eq!(std::fs::read(&path).unwrap(), old);
+    assert_eq!(names(&dir).len(), 3, "{:?}", names(&dir));
+    drop(w);
+    assert_eq!(std::fs::read(&path).unwrap(), old);
+    assert_eq!(names(&dir), ["t.mosaic", "t.mosaic.lock"]);
+
+    let mut w = Store::create(&path, 65536).unwrap();
+    churn(&mut w, 1);
+    assert_ne!(std::fs::read(&path).unwrap(), old);
+    assert_eq!(names(&dir), ["t.mosaic", "t.mosaic.lock"]);
+    churn(&mut w, 2);
+    let g = w.sb.generation;
+    drop(w);
+    assert_eq!(Store::open(&path, false).unwrap().sb.generation, g);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// Found by review: the lock file was put next to the file a symbolic link
+/// names, where version 1.0 puts it next to the name that was opened, so
+/// a reader of 1.0 and a writer of this version did not see each other.
+/// It is next to the name again. A file made through a link replaces the
+/// file the link names, and the link stays.
+#[test]
+fn symbolic_links_to_data_files() {
+    let dir = scratch("symlink");
+    let (real, links) = (dir.join("real"), dir.join("links"));
+    std::fs::create_dir_all(&real).unwrap();
+    std::fs::create_dir_all(&links).unwrap();
+    let target = real.join("f.mosaic");
+    let link = links.join("f.mosaic");
+    let mut w = Store::create(&target, 65536).unwrap();
+    churn(&mut w, 0);
+    drop(w);
+    std::fs::remove_file(real.join("f.mosaic.lock")).unwrap();
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+
+    let r = Store::open(&link, false).unwrap();
+    assert_eq!(names(&links), ["f.mosaic", "f.mosaic.lock"]);
+    assert_eq!(names(&real), ["f.mosaic"]);
+    r.finish_read().unwrap();
+    drop(r);
+
+    let mut w = Store::create(&link, 65536).unwrap();
+    churn(&mut w, 1);
+    let g = w.sb.generation;
+    drop(w);
+    assert!(std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
+    assert_eq!(names(&links), ["f.mosaic", "f.mosaic.lock"]);
+    assert_eq!(names(&real), ["f.mosaic"]);
+    assert_eq!(Store::open(&link, false).unwrap().sb.generation, g);
+    std::fs::remove_dir_all(&dir).ok();
+}

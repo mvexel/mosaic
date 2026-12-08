@@ -209,7 +209,7 @@ impl Super {
             return Err(SbError::Invalid);
         }
         // The fuzz targets cannot forge checksums; they test what lies behind.
-        if !cfg!(fuzzing) && u64_at(header_len) != xxh3_64(&b[..header_len]) {
+        if !crate::util::skip_sums() && u64_at(header_len) != xxh3_64(&b[..header_len]) {
             return Err(SbError::Invalid);
         }
         // Only a superblock with a good checksum says anything about the
@@ -996,6 +996,8 @@ pub struct Store {
     /// Fault injection for the crash test: abort in the middle of this
     /// write call (`MOSAIC_CRASH_AT_WRITE`).
     crash_at: u64,
+    /// A new file not yet in place.
+    pending: Option<Pending>,
 }
 
 fn env_u64(name: &str, default: u64) -> u64 {
@@ -1026,17 +1028,94 @@ fn hold_from_env() {
     }
 }
 
+/// A file being built under a temporary name, renamed over its target by
+/// the first commit. Dropped before that, it is removed.
+struct Pending {
+    tmp: std::path::PathBuf,
+    target: std::path::PathBuf,
+}
+
+impl Pending {
+    /// Move the file into place, and make the rename durable.
+    fn persist(mut self, sync: bool) -> Result<()> {
+        std::fs::rename(&self.tmp, &self.target)
+            .with_context(|| format!("rename {} to {}", self.tmp.display(), self.target.display()))?;
+        self.tmp.clear();
+        if sync {
+            let dir = match self.target.parent() {
+                Some(d) if !d.as_os_str().is_empty() => d,
+                _ => Path::new("."),
+            };
+            File::open(dir)
+                .and_then(|d| d.sync_all())
+                .with_context(|| format!("sync {}", dir.display()))?;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Pending {
+    fn drop(&mut self) {
+        if !self.tmp.as_os_str().is_empty() {
+            std::fs::remove_file(&self.tmp).ok();
+        }
+    }
+}
+
+/// Open a new file for `Store::create`: under a temporary name next to the
+/// target (the file a symbolic link names), so that a build that fails,
+/// for example on a full disk, leaves a file that was there as it was.
+/// Where no other file can be made (a directory that cannot be written),
+/// the target itself is truncated, as before.
+fn create_file(path: &Path) -> Result<(File, Option<Pending>)> {
+    let target = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let mut name = target.file_name().map(|n| n.to_os_string()).unwrap_or_default();
+    name.push(format!(".{}.tmp", std::process::id()));
+    let tmp = target.with_file_name(name);
+    let open_tmp = || OpenOptions::new().read(true).write(true).create_new(true).open(&tmp);
+    let r = match open_tmp() {
+        // Left by a process of the same ID that was killed.
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            std::fs::remove_file(&tmp).ok();
+            open_tmp()
+        }
+        r => r,
+    };
+    match r {
+        Ok(f) => {
+            let pending = Pending { tmp, target };
+            if let Ok(md) = std::fs::metadata(&pending.target) {
+                f.set_permissions(md.permissions()).ok();
+            }
+            Ok((f, Some(pending)))
+        }
+        Err(e) if matches!(e.raw_os_error(), Some(libc::EACCES | libc::EPERM | libc::EROFS)) => {
+            let f = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(path)
+                .with_context(|| format!("create {}", path.display()))?;
+            Ok((f, None))
+        }
+        Err(e) => Err(e).with_context(|| format!("create {}", tmp.display())),
+    }
+}
+
 impl Store {
+    /// A new, empty file at `path`. Until the first commit it is written
+    /// under a temporary name, and a file that was at `path` stays as it
+    /// was; the first commit replaces it.
     pub fn create(path: &Path, target_weight: u32) -> Result<Store> {
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(path)
-            .with_context(|| format!("create {}", path.display()))?;
-        // Truncating is reuse of everything: not while anyone reads.
-        let w = crate::lock::Writer::acquire(path, &file)?;
+        let (file, pending) = create_file(path)?;
+        // Replacing the file is reuse of everything: not while anyone
+        // reads. The lock is taken for the file that is there now, so that
+        // this process's readers of it are seen; the first commit moves it
+        // to the new file.
+        let old = pending.as_ref().and_then(|_| File::open(path).ok());
+        let w = crate::lock::Writer::acquire(path, old.as_ref().unwrap_or(&file))?;
+        drop(old);
         if let Some(g) = w.oldest_reader()? {
             bail!("{} is being read (generation {g}); not replacing it", path.display());
         }
@@ -1067,6 +1146,7 @@ impl Store {
             written: [0; 3],
             writes: AtomicU64::new(0),
             crash_at: crash_at_from_env(),
+            pending,
         })
     }
 
@@ -1169,6 +1249,7 @@ impl Store {
             written: [0; 3],
             writes: AtomicU64::new(0),
             crash_at: crash_at_from_env(),
+            pending: None,
         };
 
         s.load_space()?;
@@ -1548,6 +1629,12 @@ impl Store {
         self.pwrite(&self.sb.to_bytes(), slot * SB_SIZE)?;
         if self.sync {
             self.src.file.sync_data().context("sync superblock")?;
+        }
+        if let Some(p) = self.pending.take() {
+            p.persist(self.sync)?;
+            if let Role::Writer(w) = &self.role {
+                w.rekey(&self.src.file)?;
+            }
         }
         self.alloc.committed(self.sb.generation);
         let below = self.retire_below()?;

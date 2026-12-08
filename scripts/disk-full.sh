@@ -12,7 +12,8 @@
 # For each amount of room left, the diff is applied to a copy of the file.
 # The apply succeeds, or it fails and leaves the old elements, in a file
 # that verifies and takes the diff once there is room again. A build with
-# too little room fails and leaves a file that does not open.
+# too little room fails and leaves no file that opens; a build over a file
+# that was there fails and leaves that file as it was.
 set -euo pipefail
 M=$1; FILE=$2; DIFF=$3; PBF=$4; D=$5
 ERR=$(mktemp)  # not on the full file system
@@ -67,4 +68,20 @@ else
   if "$M" digest "$D/built.mosaic" > /dev/null 2>&1; then echo "build: a failed build left a file that opens"; exit 1; fi
   echo "build: failed, and left a file that does not open"
 fi
+rm -f "$D/filler" "$D/built.mosaic" "$D/built.mosaic.lock"
+# Over a file that was there: for each amount of room, the build fails
+# somewhere else, and the old file must come through each time.
+for room in 0 65536 131072 262144 1048576; do
+  rm -f "$D/filler"
+  cp "$FILE" "$D/built.mosaic"
+  "$M" digest "$D/built.mosaic" > /dev/null
+  fill "$room"
+  if "$M" build --tmp "$D/tmp" "$PBF" "$D/built.mosaic" > /dev/null 2> "$ERR"; then
+    echo "rebuild, room $room: succeeded"
+  else
+    [ "$(dig "$D/built.mosaic")" = "$A" ] || { echo "rebuild, room $room: the failed build changed the old file"; exit 1; }
+    ls "$D" | grep -q '\.tmp$' && { echo "rebuild, room $room: a temporary file was left"; exit 1; }
+    echo "rebuild, room $room: failed, the old file is as it was: $(tail -n 1 "$ERR")"
+  fi
+done
 rm -rf "$D/filler" "$D/tmp" "$D/built.mosaic" "$D/built.mosaic.lock" "$ERR"

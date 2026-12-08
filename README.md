@@ -22,7 +22,9 @@ zstd is built from bundled C sources, so a C compiler is needed.
 ## Commands
 
 ```bash
-# Convert a PBF (sorted by type and ID) to a Mosaic file.
+# Convert a PBF (sorted by type and ID) to a Mosaic file. The file is
+# written as out.mosaic.<pid>.tmp and renamed when done, so a build that
+# fails leaves a file that was there as it was.
 mosaic build input.osm.pbf out.mosaic [--tmp DIR] [--block-weight N]
 
 # Write every element back to a sorted PBF.
@@ -62,6 +64,19 @@ mosaic sim-relations planet.osm.pbf
 
 `--jobs N` before the command sets the number of threads.
 
+`MOSAIC_LOCK_DIR` names a directory for lock files when none can be made
+next to the data file (format.md, section 5).
+
+These environment variables are for the tests and the scripts only, and
+must not be set otherwise:
+
+| Variable | Effect |
+|----------|--------|
+| `MOSAIC_CRASH_AT_WRITE=k` | Abort the process half way through its k-th write |
+| `MOSAIC_HOLD_READ=path` | A reader that opened a file creates `path.held`, then waits up to ten minutes for `path` to exist, holding its generation: a writer cannot reuse space meanwhile |
+| `MOSAIC_JOURNAL_SEGMENT`, `MOSAIC_JOURNAL_MIN` | Size of free-space journal segments, and the smallest journal that is condensed |
+| `MOSAIC_TREE_LEAF` | Target size of tree leaves |
+
 ## Scripts
 
 | Script | Purpose |
@@ -94,4 +109,7 @@ with an in-memory model after every commit.
 `fuzz/` holds cargo-fuzz targets for each decoder: blocks, tree nodes,
 envelopes, superblocks, free space, osmChange, PBF, and whole files.
 `scripts/fuzz.sh 900` runs each for 15 minutes. Inputs that made a target
-fail are kept in `fuzz/regressions`, and each fix has a test.
+fail are kept in `fuzz/regressions`, and each fix has a test. `cargo test`
+replays them as well (`golden_tests::fuzz_regressions`), in a child process
+that skips checksums, as the fuzz build does (`MOSAIC_TEST_NO_SUMS`, read in
+test builds only).

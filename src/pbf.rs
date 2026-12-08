@@ -198,10 +198,12 @@ mod tests {
         out.extend_from_slice(b);
     }
 
-    /// Found by fuzzing (fuzz/regressions/pbf): the `osmpbf` crate panics
-    /// on a relation member of a type it does not know. Here such a file
-    /// is made by hand, one relation whose member has type 7; reading it is
-    /// an error, not a crash.
+    /// Found by fuzzing: the `osmpbf` crate panics on damaged blocks. The
+    /// input in fuzz/regressions/pbf overflows a multiplication, which
+    /// panics only with overflow checks (`golden_tests::fuzz_regressions`).
+    /// A relation member of a type it does not know panics in any build:
+    /// here such a file is made by hand, one relation whose member has
+    /// type 7; reading it is an error, not a crash.
     #[test]
     fn unknown_member_type_is_an_error() {
         let mut rel = vec![0x08, 0x02];

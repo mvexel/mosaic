@@ -188,7 +188,7 @@ pub fn unwrap_max(kind: u8, b: &[u8], max: usize) -> Result<Cow<'_, [u8]>> {
         .with_context(|| format!("{name}: payload of {stored_len} bytes outside the extent"))?;
     let stored = u64::from_le_bytes(b[end..end + 8].try_into().unwrap_or([0; 8]));
     // The fuzz targets cannot forge checksums; they test what lies behind.
-    if !cfg!(fuzzing) && stored != xxh3_64(&b[..end]) {
+    if !crate::util::skip_sums() && stored != xxh3_64(&b[..end]) {
         bail!("{name}: checksum mismatch");
     }
     let payload = &b[start..end];

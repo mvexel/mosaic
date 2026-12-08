@@ -649,7 +649,7 @@ impl Decoder {
             lens: Vec::new(),
             inflated: 0,
             #[cfg(any(test, fuzzing))]
-            skip_sums: cfg!(fuzzing),
+            skip_sums: crate::util::skip_sums(),
         })
     }
 

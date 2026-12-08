@@ -103,7 +103,9 @@ fn held_elsewhere(f: &File, off: u64) -> Result<bool> {
 /// file open: one descriptor, because closing any descriptor of a file
 /// drops all of the process's POSIX locks on it.
 struct Shared {
-    key: (u64, u64),
+    /// Device and inode of the data file. A file built under another name
+    /// changes it when it is renamed into place (`Writer::rekey`).
+    key: Mutex<(u64, u64)>,
     file: File,
     map: memmap2::MmapRaw,
     st: Mutex<State>,
@@ -229,12 +231,11 @@ fn nonce() -> u64 {
     xxhash_rust::xxh3::xxh3_64(&[t.to_le_bytes(), (std::process::id() as u64).to_le_bytes()].concat())
 }
 
-/// Where the lock file of a data file may be: next to it, else in
-/// `MOSAIC_LOCK_DIR`.
+/// Where the lock file of a data file may be: next to the name it was
+/// opened by, else in `MOSAIC_LOCK_DIR`. A symbolic link is not resolved,
+/// as in version 1.0 of the format: processes that open one file by
+/// different names do not see each other.
 fn candidates(path: &Path, key: (u64, u64)) -> Vec<PathBuf> {
-    // Next to the file itself, not next to a symbolic link to it: every
-    // process must find the same lock file, whichever name it opened.
-    let path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     let mut name = path.file_name().map(|n| n.to_os_string()).unwrap_or_default();
     name.push(".lock");
     let mut v = vec![path.with_file_name(name)];
@@ -303,7 +304,7 @@ fn shared(path: &Path, data: &File) -> Result<Option<Arc<Shared>>> {
     let md = data.metadata().context("lock file: stat the data file")?;
     let key = (md.dev(), md.ino());
     let mut reg = REGISTRY.lock().unwrap();
-    if let Some(s) = reg.iter().find(|s| s.key == key) {
+    if let Some(s) = reg.iter().find(|s| *s.key.lock().unwrap() == key) {
         return Ok(Some(s.clone()));
     }
     let Some((file, lock_path)) = open_lock_file(path, key)? else {
@@ -314,7 +315,7 @@ fn shared(path: &Path, data: &File) -> Result<Option<Arc<Shared>>> {
         file.set_len(SIZE as u64).context("lock file: size")?;
     }
     let map = memmap2::MmapOptions::new().len(SIZE).map_raw(&file).context("lock file: map")?;
-    let s = Arc::new(Shared { key, file, map, st: Mutex::new(State::default()) });
+    let s = Arc::new(Shared { key: Mutex::new(key), file, map, st: Mutex::new(State::default()) });
     // Every opener writes the same header; a header naming another file is
     // left from a file that was replaced, and is rewritten.
     let header_ok = s.word(0).load(Ordering::SeqCst) == u64::from_le_bytes(*MAGIC)
@@ -407,6 +408,20 @@ impl Writer {
             bail!("{} is being written by another process", path.display());
         }
         Ok(Writer { shared: Some(s) })
+    }
+
+    /// The data file is now `data`, renamed over the one the lock was
+    /// taken for: this process's stores of it share the lock file, and the
+    /// header names it.
+    pub fn rekey(&self, data: &File) -> Result<()> {
+        let md = data.metadata().context("lock file: stat the data file")?;
+        let key = (md.dev(), md.ino());
+        let s = self.shared.as_ref().unwrap();
+        let _reg = REGISTRY.lock().unwrap();
+        *s.key.lock().unwrap() = key;
+        s.word(16).store(key.0, Ordering::SeqCst);
+        s.word(24).store(key.1, Ordering::SeqCst);
+        Ok(())
     }
 
     /// The oldest generation a reader uses, if any reads the file.
