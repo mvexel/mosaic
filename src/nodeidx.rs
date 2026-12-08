@@ -26,9 +26,9 @@ const CHUNK_BITS: u32 = 16;
 const LIST_MAX: usize = 4096;
 
 /// Chunk numbers below this are found by direct index, 4 bytes per chunk
-/// number up to the highest in use: at most 64 MiB, for IDs below 2^40.
+/// number up to the highest in use: at most 16 MiB, for IDs below 2^38.
 /// Chunks above it (rare, very large IDs) are found by binary search.
-const DIRECT_CHUNKS: u64 = 1 << 24;
+const DIRECT_CHUNKS: u64 = 1 << 22;
 
 /// A set of non-negative IDs, filled in ascending order, that answers the
 /// rank of a member: how many members are smaller. Chunks of 2^16 IDs are
@@ -197,7 +197,8 @@ impl NodeIndexWriter {
         let file = OpenOptions::new()
             .read(true)
             .write(true)
-            .create_new(true)
+            .create(true)
+            .truncate(true)
             .open(&path)
             .with_context(|| format!("create {}", path.display()))?;
         std::fs::remove_file(&path).ok();
@@ -403,6 +404,43 @@ mod tests {
         let idx = index_of(&dir, &[0, 1, 65_536]);
         assert_eq!(idx.lookup(0), Some((0, 0)));
         assert_eq!(idx.lookup(65_536), Some((65_536, -65_536)));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// IDs past the direct index, up to 2^62 - 1, are found, and the memory
+    /// follows the number of IDs, not the largest. Before, one node or member
+    /// way near 2^62 made the build allocate 2^61 bytes and abort.
+    #[test]
+    fn very_large_ids() {
+        let dir = std::env::temp_dir().join(format!("mosaic-nodeidx-l-{}", std::process::id()));
+        let ids = [0, 5, (1 << 40) - 1, 1 << 40, (1 << 40) + 70_000, (1 << 48) + 5, (1 << 62) - 1];
+        let idx = index_of(&dir, &ids);
+        for &id in &ids {
+            assert_eq!(idx.lookup(id), Some((id as i32, -(id as i32))), "{id}");
+        }
+        for id in [6, (1 << 40) + 1, (1 << 48) + 4, 1 << 50, (1 << 62) - 2, i64::MAX] {
+            assert_eq!(idx.lookup(id), None, "{id}");
+        }
+        assert!(idx.set_bytes() < 1 << 20, "{}", idx.set_bytes());
+        let set = IdSet::from_sorted(&ids);
+        assert!(ids.iter().all(|&id| set.contains(id)));
+        assert!(!set.contains(6) && !set.contains((1 << 62) - 2) && !set.contains(-1));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Two builds that share a scratch directory keep their coordinates
+    /// apart. Before, both wrote one file of a fixed name.
+    #[test]
+    fn two_writers_in_one_directory() {
+        let dir = std::env::temp_dir().join(format!("mosaic-nodeidx-2-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut a = NodeIndexWriter::create(&dir).unwrap();
+        let mut b = NodeIndexWriter::create(&dir).unwrap();
+        a.append(&[1, 2], &[[10, 10], [20, 20]]).unwrap();
+        b.append(&[1, 2], &[[-10, -10], [-20, -20]]).unwrap();
+        let (a, b) = (a.finish().unwrap(), b.finish().unwrap());
+        assert_eq!((a.lookup(2), b.lookup(2)), (Some((20, 20)), Some((-20, -20))));
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0, "scratch files left");
         std::fs::remove_dir_all(&dir).ok();
     }
 }
