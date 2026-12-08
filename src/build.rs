@@ -10,7 +10,7 @@
 use crate::batch::{Batch, Meta, MEMBER_NODE, MEMBER_REL, MEMBER_WAY};
 use crate::block::{Encoder, NFRAMES};
 use crate::nodeidx::{IdSet, NodeIndex, NodeIndexWriter, WayGeoms};
-use crate::pbf::{id_problem, Block, DenseMeta, Info, Order, PbfIndex, Span};
+use crate::pbf::{id_problem, tags, Block, DenseMeta, Info, Order, PbfIndex, Span};
 use crate::rings;
 use crate::spill::{Spill, Worker, Workers};
 use crate::envelope::{K_IDMAP_NODE, K_REFS_NODE};
@@ -82,14 +82,18 @@ fn partition_of(home: Tile, zp: u8) -> u64 {
     }
 }
 
-fn check_coord(id: i64, lon: i32, lat: i32) -> Result<()> {
-    if !(-1_800_000_000..=1_800_000_000).contains(&lon)
-        || !(-900_000_000..=900_000_000).contains(&lat)
+/// Check coordinates in nanodegrees, as the PBF reader computes them from
+/// a block's offsets and granularity. They are checked in 10⁻⁷ degrees,
+/// as stored, but before they are narrowed to 32 bits: narrowed, a value
+/// far out of range can wrap into it.
+fn check_coord(id: i64, lon: i64, lat: i64) -> Result<()> {
+    if !(-1_800_000_000..=1_800_000_000).contains(&(lon / 100))
+        || !(-900_000_000..=900_000_000).contains(&(lat / 100))
     {
         bail!(
             "node {id}: coordinates out of range: lon {}, lat {}",
-            lon as f64 / 1e7,
-            lat as f64 / 1e7
+            lon as f64 / 1e9,
+            lat as f64 / 1e9
         );
     }
     Ok(())
@@ -165,7 +169,7 @@ fn node_block(block: &Block, w: &mut Worker, opts: &BuildOpts, spill: &Spill) ->
         for (k, n) in g.dense_nodes().enumerate() {
             let (id, lon, lat) = (n.id(), n.decimicro_lon(), n.decimicro_lat());
             out.span.see(0, id)?;
-            check_coord(id, lon, lat)?;
+            check_coord(id, n.nano_lon(), n.nano_lat())?;
             let home = Tile::of_point(lon, lat, ZMAX);
             let i = w.slot(home.ancestor(opts.part_zoom).0);
             let info = dense.get(k, n.info())?;
@@ -174,7 +178,8 @@ fn node_block(block: &Block, w: &mut Worker, opts: &BuildOpts, spill: &Spill) ->
             out.with_meta += info.any() as u64;
             b.push_node(id, lon, lat, meta);
             let mut any = false;
-            for (k, v) in n.tags() {
+            for t in tags(block.raw_stringtable(), n.raw_tags()) {
+                let (k, v) = t.with_context(|| format!("node {id}: tags"))?;
                 let k = b.strings.intern(k.as_bytes());
                 let v = b.strings.intern(v.as_bytes());
                 b.push_node_tag(k, v);
@@ -186,7 +191,7 @@ fn node_block(block: &Block, w: &mut Worker, opts: &BuildOpts, spill: &Spill) ->
         for n in g.nodes() {
             let (id, lon, lat) = (n.id(), n.decimicro_lon(), n.decimicro_lat());
             out.span.see(0, id)?;
-            check_coord(id, lon, lat)?;
+            check_coord(id, n.nano_lon(), n.nano_lat())?;
             let home = Tile::of_point(lon, lat, ZMAX);
             let i = w.slot(home.ancestor(opts.part_zoom).0);
             let info = Info::of(&n.info())?;
@@ -195,7 +200,8 @@ fn node_block(block: &Block, w: &mut Worker, opts: &BuildOpts, spill: &Spill) ->
             out.with_meta += info.any() as u64;
             b.push_node(id, lon, lat, meta);
             let mut any = false;
-            for (k, v) in n.tags() {
+            for t in tags(block.raw_stringtable(), n.raw_tags()) {
+                let (k, v) = t.with_context(|| format!("node {id}: tags"))?;
                 let k = b.strings.intern(k.as_bytes());
                 let v = b.strings.intern(v.as_bytes());
                 b.push_node_tag(k, v);
@@ -274,7 +280,8 @@ fn way_block(
             let b = &mut w.batches[i];
             out.with_meta += info.any() as u64;
             b.push_way(id, meta);
-            for (k, v) in way.tags() {
+            for t in tags(block.raw_stringtable(), way.raw_tags()) {
+                let (k, v) = t.with_context(|| format!("way {id}: tags"))?;
                 let k = b.strings.intern(k.as_bytes());
                 let v = b.strings.intern(v.as_bytes());
                 b.push_way_tag(k, v);
@@ -381,7 +388,8 @@ fn rel_block(
             let b = &mut w.batches[i];
             out.with_meta += info.any() as u64;
             let row = b.push_rel(id, meta);
-            for (k, v) in rel.tags() {
+            for t in tags(block.raw_stringtable(), rel.raw_tags()) {
+                let (k, v) = t.with_context(|| format!("relation {id}: tags"))?;
                 let k = b.strings.intern(k.as_bytes());
                 let v = b.strings.intern(v.as_bytes());
                 b.push_rel_tag(k, v);
@@ -716,11 +724,13 @@ fn build_partition(
 }
 
 /// Refuse an output that cannot or should not be replaced, before any work
-/// is done: one in a directory that does not exist, the input itself, a
-/// file that is not a Mosaic file (nor what an interrupted build leaves),
-/// or a file that is being read or written. `Store::create` checks readers
-/// and writers again when it replaces it.
+/// is done: one in a directory that does not exist or cannot be written,
+/// the input itself, a file that cannot be written, a file that is not a
+/// Mosaic file (nor what an interrupted build leaves), or a file that is
+/// being read or written. `Store::create` checks readers and writers again
+/// when it replaces it.
 fn check_output(input: &Path, output: &Path) -> Result<()> {
+    use crate::store::{MAGIC, SB_SIZE};
     use std::os::unix::fs::{FileExt, MetadataExt};
     let Ok(out) = std::fs::metadata(output) else {
         let dir = output
@@ -729,6 +739,9 @@ fn check_output(input: &Path, output: &Path) -> Result<()> {
             .unwrap_or(Path::new("."));
         if !dir.is_dir() {
             bail!("{}: the directory {} does not exist", output.display(), dir.display());
+        }
+        if !writable_dir(dir) {
+            bail!("{}: the directory {} cannot be written", output.display(), dir.display());
         }
         return Ok(());
     };
@@ -739,13 +752,24 @@ fn check_output(input: &Path, output: &Path) -> Result<()> {
     if !out.is_file() {
         bail!("{} exists and is not a regular file", output.display());
     }
-    let f = std::fs::File::open(output).with_context(|| format!("open {}", output.display()))?;
-    let mut head = [0u8; 8];
-    let n = f.read_at(&mut head, 0).unwrap_or(0);
-    // A Mosaic file, a file of the prototype, or the zeros an interrupted
-    // build leaves where the superblock goes.
-    let known = head.starts_with(b"MOSAIC") || &head == crate::store::MAGIC;
-    if n > 0 && !known && head[..n].iter().any(|&b| b != 0) {
+    let f = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(output)
+        .with_context(|| format!("{} exists and cannot be written", output.display()))?;
+    // A Mosaic file has a superblock in slot 0 or slot 1; a file of the
+    // prototype starts with its magic. A build starts from an empty file
+    // and writes the superblock last, so an interrupted one leaves zeros
+    // where the superblocks go, and the lock file it made names the file.
+    let mut head = vec![0u8; 2 * SB_SIZE as usize];
+    let n = f.read_at(&mut head, 0).with_context(|| format!("read {}", output.display()))?;
+    let head = &head[..n];
+    let at = |off: usize| head.get(off..off + MAGIC.len());
+    let mosaic = at(0) == Some(&MAGIC[..])
+        || at(SB_SIZE as usize) == Some(&MAGIC[..])
+        || head.starts_with(b"MOSAIC");
+    let interrupted = head.iter().all(|&b| b == 0) && (n == 0 || crate::lock::names(output, &f));
+    if !mosaic && !interrupted {
         bail!(
             "{} exists and is not a Mosaic file; not replacing it (remove it first)",
             output.display()
@@ -756,6 +780,16 @@ fn check_output(input: &Path, output: &Path) -> Result<()> {
         bail!("{} is being read (generation {g}); not replacing it", output.display());
     }
     Ok(())
+}
+
+/// Whether files can be made in the directory `dir`.
+fn writable_dir(dir: &Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    let Ok(c) = std::ffi::CString::new(dir.as_os_str().as_bytes()) else {
+        return false;
+    };
+    // SAFETY: access reads a NUL-terminated path and changes nothing.
+    unsafe { libc::access(c.as_ptr(), libc::W_OK | libc::X_OK) == 0 }
 }
 
 pub fn build(input: &Path, output: &Path, opts: &BuildOpts) -> Result<BuildReport> {
@@ -1196,6 +1230,11 @@ mod tests {
             ("old-time", vec![dense(&[(1, 0, 0)], &[(1, vec![1]), (2, vec![-1000])])], "timestamp -1000 s"),
             ("late-time", vec![dense(&[(1, 0, 0)], &[(1, vec![1]), (2, vec![1 << 32])])], "2106"),
             ("changeset", vec![dense(&[(1, 0, 0)], &[(1, vec![1]), (3, vec![1 << 32])])], "changeset 4294967296"),
+            // A latitude of 429 degrees through the block's lat_offset,
+            // which wraps to 0 when narrowed to 32 bits.
+            ("lat-offset", vec![[dense(&[(1, 0, 20)], &[]), int(19, (1 << 32) * 100)].concat()], "out of range"),
+            ("lon-offset", vec![[dense(&[(1, 0, 20)], &[]), int(20, (1 << 32) * 100)].concat()], "out of range"),
+            ("member-type", vec![relations(&[(1, vec![(7, 1)])])], "damaged: the PBF reader failed"),
         ];
         for (name, blocks, want) in cases {
             let (out, r) = try_build(&dir, name, &blocks);
@@ -1244,6 +1283,84 @@ mod tests {
         let s = check_file(&out, &dir.join("extreme.osm.pbf"));
         for (ty, id) in [(NODE, max), (NODE, hi + 1), (WAY, hi), (WAY, max), (REL, hi), (REL, max)] {
             assert!(s.idmap_get(ty, id).unwrap() != Tile::ABSENT, "{ty} {id}");
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Tags whose string table index is outside the table or whose string
+    /// is not UTF-8 are refused by the build and by the digest that `check`
+    /// compares. Before, the PBF reader ended an element's tags at such a
+    /// tag without an error: the build dropped it and every tag after it,
+    /// and `check` saw the same and called the file identical.
+    #[test]
+    fn refuses_damaged_strings() {
+        let dir = scratch("strings");
+        let st: &[&[u8]] = &[b"", b"a", b"b", b"c", b"\xff\xfe"];
+        let n = nodes(&[1]);
+        let cases: Vec<(&str, Vec<u8>, &str)> = vec![
+            ("way-utf8", block_of(st, tagged_way(1, &[1, 4, 2], &[3, 3, 3])), "not UTF-8"),
+            ("way-key", block_of(st, tagged_way(1, &[1, 99, 2], &[3, 3, 3])), "outside the string table"),
+            ("way-value", block_of(st, tagged_way(1, &[1, 2], &[3, 99])), "outside the string table"),
+            ("way-keys", block_of(st, tagged_way(1, &[1, 2], &[3])), "more tag keys than values"),
+            ("rel-utf8", block_of(st, tagged_relation(1, &[1, 2], &[4, 3])), "not UTF-8"),
+            ("rel-key", block_of(st, tagged_relation(1, &[99], &[3])), "outside the string table"),
+            ("dense-key", block_of(st, tagged_dense(&[1, 3, 99, 3, 0])), "outside the string table"),
+            ("dense-negative", block_of(st, tagged_dense(&[-1, 3, 0])), "outside the string table"),
+            ("dense-utf8", block_of(st, tagged_dense(&[1, 4, 0])), "not UTF-8"),
+        ];
+        for (name, block, want) in cases {
+            let blocks = if name.starts_with("dense") { vec![block] } else { vec![n.clone(), block] };
+            let (out, r) = try_build(&dir, name, &blocks);
+            let e = format!("{:#}", r.err().unwrap_or_else(|| panic!("{name}: built")));
+            assert!(e.contains(want), "{name}: {e}");
+            assert!(!out.exists(), "{name}: an output was written");
+            let e = format!("{:#}", digest_pbf(&dir.join(format!("{name}.osm.pbf")), false).unwrap_err());
+            assert!(e.contains(want), "{name}: digest: {e}");
+        }
+        // The same tags with good strings build, and every tag is kept.
+        let (out, r) = try_build(&dir, "good", &[n, block_of(st, tagged_way(1, &[1, 3, 2], &[3, 3, 3]))]);
+        r.unwrap();
+        let s = check_file(&out, &dir.join("good.osm.pbf"));
+        let (d, _) = digest_mosaic(&s, false).unwrap();
+        assert_eq!(d.count, [1, 1, 0]);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Blocks without elements (no groups, or a changeset only) between
+    /// blocks of elements. Before, such a block made the index of the
+    /// input put the start of the ways or relations too late, and the
+    /// ways or relations before it were left out of the file without an
+    /// error.
+    #[test]
+    fn builds_around_empty_blocks() {
+        let dir = scratch("empty");
+        let (e, c) = (empty_block(), changeset_block());
+        let n = || nodes(&[1, 2, 3]);
+        let w = |id: i64| ways(&[(id, vec![1, 2])]);
+        let r = || relations(&[(1, vec![(1, 1)])]);
+        let cases: Vec<(&str, Vec<Vec<u8>>, [u64; 3])> = vec![
+            ("between-ways", vec![n(), w(1), w(2), e.clone(), w(3), r()], [3, 3, 1]),
+            ("trailing", vec![nodes(&[1]), nodes(&[2]), nodes(&[3]), w(1), e.clone()], [3, 1, 0]),
+            ("before-rels", vec![n(), w(1), e.clone(), w(2), r()], [3, 2, 1]),
+            ("changesets", vec![c.clone(), n(), c.clone(), w(1), c.clone(), c.clone(), w(2), c.clone(), r(), c.clone()], [3, 2, 1]),
+            ("many", vec![n(), e.clone(), e.clone(), e.clone(), w(1), e.clone(), e.clone(), w(2), e.clone(), w(3), e.clone()], [3, 3, 0]),
+            ("nodes-only", vec![nodes(&[1]), e.clone(), e.clone(), nodes(&[2])], [2, 0, 0]),
+            ("no-elements", vec![e.clone(), c.clone()], [0, 0, 0]),
+        ];
+        for (name, blocks, want) in cases {
+            let (out, res) = try_build(&dir, name, &blocks);
+            let rep = res.unwrap_or_else(|err| panic!("{name}: {err:#}"));
+            assert_eq!(rep.counts, want, "{name}");
+            check_file(&out, &dir.join(format!("{name}.osm.pbf")));
+        }
+        // Out of order across empty blocks is still refused.
+        for (name, blocks) in [
+            ("unsorted-nodes", vec![nodes(&[5]), e.clone(), [nodes(&[3]), w(1)].concat()]),
+            ("unsorted-ways", vec![n(), w(5), e.clone(), e.clone(), w(4), r()]),
+            ("unsorted-types", vec![n(), w(5), e.clone(), nodes(&[9]), r()]),
+        ] {
+            let err = format!("{:#}", try_build(&dir, name, &blocks).1.unwrap_err());
+            assert!(err.contains("not sorted"), "{name}: {err}");
         }
         std::fs::remove_dir_all(&dir).ok();
     }
@@ -1319,11 +1436,35 @@ mod tests {
         assert!(e.contains("not a Mosaic file"), "{e}");
         assert_eq!(std::fs::read(&other).unwrap(), b"some notes\n");
 
-        let out = dir.join("out.mosaic");
-        for start in [&[][..], &[0u8; 100][..]] {
-            std::fs::write(&out, start).unwrap();
-            build(&input, &out, &o).unwrap();
+        // Zeros at the start are not enough: the slots of a fresh build
+        // are found by their magic, and zeros only count as what an
+        // interrupted build left when its lock file names the file. Before,
+        // any file that began with eight zero bytes was replaced.
+        let zeros = [&[0u8; 8][..], b"important data, not a Mosaic file\n"].concat();
+        for (name, bytes) in [("zeros.dat", zeros), ("hundred-zeros.dat", vec![0u8; 100])] {
+            let f = write(&dir, name, &bytes);
+            let e = format!("{:#}", build(&input, &f, &o).unwrap_err());
+            assert!(e.contains("not a Mosaic file"), "{name}: {e}");
+            assert_eq!(std::fs::read(&f).unwrap(), bytes, "{name}");
         }
+
+        // An empty file, and what an interrupted build leaves: an empty
+        // or sparse file and a lock file that names it.
+        let out = dir.join("out.mosaic");
+        std::fs::write(&out, b"").unwrap();
+        build(&input, &out, &o).unwrap();
+        for len in [100u64, 1 << 20] {
+            std::fs::remove_file(&out).unwrap();
+            drop(Store::create(&out, 8192).unwrap());
+            let f = std::fs::OpenOptions::new().write(true).open(&out).unwrap();
+            f.set_len(len).unwrap();
+            build(&input, &out, &o).unwrap_or_else(|e| panic!("{len}: {e:#}"));
+        }
+        // A built file has its superblock in slot 1 and zeros in slot 0; it
+        // is replaced for its magic, also without a lock file.
+        let head = std::fs::read(&out).unwrap();
+        assert!(head[..8].iter().all(|&b| b == 0) && &head[4096..4104] == crate::store::MAGIC);
+        std::fs::remove_file(dir.join("out.mosaic.lock")).unwrap();
         build(&input, &out, &o).unwrap();
         let reader = Store::open(&out, false).unwrap();
         let before = std::fs::read(&out).unwrap();
@@ -1341,11 +1482,34 @@ mod tests {
 
         let e = format!("{:#}", build(&input, &dir.join("no/such/dir/out.mosaic"), &o).unwrap_err());
         assert!(e.contains("does not exist"), "{e}");
+
+        // An output that cannot be written is refused before any work.
+        // Before, the build ran every pass and failed only at the end.
+        // Permissions do not hold back root.
+        // SAFETY: geteuid has no preconditions.
+        if unsafe { libc::geteuid() } != 0 {
+            use std::os::unix::fs::PermissionsExt;
+            let set = |p: &Path, mode: u32| std::fs::set_permissions(p, std::fs::Permissions::from_mode(mode)).unwrap();
+            set(&out, 0o444);
+            let e = format!("{:#}", build(&input, &out, &o).unwrap_err());
+            assert!(e.contains("cannot be written"), "{e}");
+            assert!(!e.contains("create"), "{e}");
+            set(&out, 0o644);
+            let ro = dir.join("read-only");
+            std::fs::create_dir_all(&ro).unwrap();
+            set(&ro, 0o555);
+            let e = format!("{:#}", build(&input, &ro.join("out.mosaic"), &o).unwrap_err());
+            set(&ro, 0o755);
+            assert!(e.contains("cannot be written"), "{e}");
+        }
         std::fs::remove_dir_all(&dir).ok();
     }
 
-    /// A damaged input fails the build or, if it still parses, builds a
-    /// consistent file; it never panics.
+    /// A damaged input fails the build or, if every element still reads,
+    /// builds a consistent file that holds those elements; it never
+    /// panics. The digest reads the input as strictly as the build, so a
+    /// tag the build dropped would show. Only a few mutations build: most
+    /// break a blob, and many of the rest a string table index.
     #[test]
     fn damaged_input_does_not_panic() {
         use crate::util::fuzz::{mutate, no_panic, Rng};
@@ -1373,7 +1537,7 @@ mod tests {
                 }
             });
         }
-        assert!(built > 10 && refused > 10, "{built} built, {refused} refused");
+        assert!(built > 5 && refused > 10, "{built} built, {refused} refused");
         std::fs::remove_dir_all(&dir).ok();
     }
 }

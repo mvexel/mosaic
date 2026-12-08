@@ -11,7 +11,8 @@
 # or hold the old elements untouched (stopped before the output was
 # replaced), or the new ones in a file that passes `verify` (the build had
 # finished, or was stopped after its superblock reached the file). No
-# scratch file may be left behind.
+# scratch file may be left behind, and a file that does not open must be
+# replaced by the next build.
 set -uo pipefail
 M=$1; IN=$2; OLD=$3; W=$4; POINTS=${5:-20}
 mkdir -p "$W"
@@ -34,6 +35,8 @@ judge() {
   d=$(dig "$W/out.mosaic")
   if [ -z "$d" ]; then
     seen[does-not-open]=$((${seen[does-not-open]:-0} + 1))
+    # What is left is replaced by the next build.
+    "$M" build "$IN" "$W/out.mosaic" --tmp "$W" > /dev/null 2>&1 || no "$what: a build does not replace what is left"
   elif [ "$d" = "$A" ]; then
     seen[old]=$((${seen[old]:-0} + 1))
   elif [ "$d" = "$B" ]; then

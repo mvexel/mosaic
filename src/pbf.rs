@@ -34,6 +34,9 @@ pub struct PbfIndex {
     /// First blob that holds ways or relations; first that holds relations.
     pub first_way: usize,
     pub first_rel: usize,
+    /// Ends of the node and way ranges.
+    node_end: usize,
+    way_end: usize,
     pub repl_seq: i64,
     pub repl_ts: i64,
     /// Replication base URL from the header, empty if absent.
@@ -265,21 +268,32 @@ fn decompress(file: &File, at: &BlobAt) -> Result<(Vec<u8>, Range<usize>)> {
 
 thread_local! {
     /// Guarded calls under way on this thread, and the message of the last
-    /// panic one of them caught.
+    /// panic one of them caught, with whether it was in the PBF reader.
     static GUARDS: Cell<u32> = const { Cell::new(0) };
-    static CAUGHT: RefCell<String> = const { RefCell::new(String::new()) };
+    static CAUGHT: RefCell<(String, bool)> = const { RefCell::new((String::new(), false)) };
+}
+
+/// Whether a panic at `file` is in the PBF reader: in `osmpbf` or the
+/// protobuf code it parses with.
+fn in_reader(file: &str) -> bool {
+    Path::new(file).components().any(|c| {
+        let c = c.as_os_str().to_string_lossy();
+        c.starts_with("osmpbf-") || c.starts_with("protobuf-")
+    })
 }
 
 /// Run `f`, turning a panic into an error. `osmpbf` panics on some damaged
 /// blocks (a member type out of range, for one); such a panic is kept off
-/// the terminal and reported as damage.
+/// the terminal and reported as damage. A panic elsewhere is a bug of this
+/// program, not damage, and is reported as such.
 fn guarded<T>(f: impl FnOnce() -> Result<T>) -> Result<T> {
     static HOOK: Once = Once::new();
     HOOK.call_once(|| {
         let prev = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |info| {
             if GUARDS.with(|g| g.get()) > 0 {
-                CAUGHT.with(|c| *c.borrow_mut() = info.to_string());
+                let reader = info.location().is_some_and(|l| in_reader(l.file()));
+                CAUGHT.with(|c| *c.borrow_mut() = (info.to_string(), reader));
             } else {
                 prev(info)
             }
@@ -290,10 +304,13 @@ fn guarded<T>(f: impl FnOnce() -> Result<T>) -> Result<T> {
     GUARDS.with(|g| g.set(g.get() - 1));
     match r {
         Ok(r) => r,
-        Err(_) => bail!(
-            "damaged: the PBF reader failed on this block ({})",
-            CAUGHT.with(|c| std::mem::take(&mut *c.borrow_mut()))
-        ),
+        Err(_) => {
+            let (msg, reader) = CAUGHT.with(|c| std::mem::take(&mut *c.borrow_mut()));
+            if reader {
+                bail!("damaged: the PBF reader failed on this block ({msg})")
+            }
+            bail!("internal error, a bug in mosaic and not a fault of the input ({msg})")
+        }
     }
 }
 
@@ -333,6 +350,8 @@ impl PbfIndex {
             blobs,
             first_way: 0,
             first_rel: 0,
+            node_end: 0,
+            way_end: 0,
             repl_seq: 0,
             repl_ts: 0,
             repl_url: String::new(),
@@ -356,23 +375,16 @@ impl PbfIndex {
             idx.repl_ts = h.osmosis_replication_timestamp().unwrap_or(0);
             idx.repl_url = h.osmosis_replication_base_url().unwrap_or("").to_string();
         }
-        // Highest element type present in a blob is monotone in a sorted file.
-        let top = |i: usize| -> Result<u8> {
-            let b = idx.block(idx.blobs[i])?;
-            let (_, w, r) = kinds(&b);
-            Ok(if r {
-                2
-            } else if w {
-                1
-            } else {
-                0
-            })
-        };
-        let search = |level: u8| -> Result<usize> {
+        // The highest element type of the first blob from a given one on
+        // that holds elements never goes down in a sorted file. A blob
+        // without elements (a block of no groups, or of changesets only)
+        // has no type of its own and takes that of the blob after it.
+        let mut tops = Tops(vec![UNKNOWN; idx.blobs.len()]);
+        let search = |tops: &mut Tops, level: u8| -> Result<usize> {
             let (mut lo, mut hi) = (0usize, idx.blobs.len());
             while lo < hi {
                 let mid = (lo + hi) / 2;
-                if top(mid)? < level {
+                if tops.next_full(&idx, mid)?.1 < level {
                     lo = mid + 1;
                 } else {
                     hi = mid;
@@ -380,11 +392,17 @@ impl PbfIndex {
             }
             Ok(lo)
         };
-        let first_way = search(1)?;
+        let first_way = search(&mut tops, 1)?;
         // In a file that is not sorted the two searches may disagree; the
         // ranges must still cover every blob, so that the order check sees
         // every pair of neighbours.
-        let first_rel = search(2)?.max(first_way);
+        let first_rel = search(&mut tops, 2)?.max(first_way);
+        // A range ends with the first blob after it that holds elements,
+        // past any empty ones, so that the order check sees that blob
+        // follow the range's last elements.
+        let n = idx.blobs.len();
+        idx.node_end = (tops.next_full(&idx, first_way)?.0 + 1).min(n);
+        idx.way_end = (tops.next_full(&idx, first_rel)?.0 + 1).min(n);
         idx.first_way = first_way;
         idx.first_rel = first_rel;
         Ok(idx)
@@ -408,12 +426,12 @@ impl PbfIndex {
     }
 
     /// Blobs that can hold nodes, ways, relations. Neighbouring ranges
-    /// overlap by one blob in case a blob mixes two types.
+    /// overlap by one blob that holds elements, in case it mixes two types.
     pub fn node_range(&self) -> Range<usize> {
-        0..(self.first_way + 1).min(self.blobs.len())
+        0..self.node_end
     }
     pub fn way_range(&self) -> Range<usize> {
-        self.first_way..(self.first_rel + 1).min(self.blobs.len())
+        self.first_way..self.way_end
     }
     pub fn rel_range(&self) -> Range<usize> {
         self.first_rel..self.blobs.len()
@@ -459,6 +477,36 @@ impl PbfIndex {
     fn work<T>(&self, off: u64, work: &impl Fn(&Block) -> Result<T>) -> Result<T> {
         let b = self.block(off)?;
         guarded(|| work(&b)).with_context(|| format!("{}: blob at byte {off}", self.path.display()))
+    }
+}
+
+/// A blob not read yet, and one without elements, in `Tops`.
+const UNKNOWN: u8 = u8::MAX;
+const EMPTY: u8 = 3;
+
+/// The highest element type of each blob (0 node, 1 way, 2 relation, or
+/// `EMPTY`), read when first asked for.
+struct Tops(Vec<u8>);
+
+impl Tops {
+    /// The first blob from `i` on that holds elements, and its highest
+    /// element type; the number of blobs and `EMPTY` if there is none.
+    fn next_full(&mut self, idx: &PbfIndex, i: usize) -> Result<(usize, u8)> {
+        for j in i..self.0.len() {
+            if self.0[j] == UNKNOWN {
+                let b = idx.block(idx.blobs[j])?;
+                self.0[j] = match kinds(&b) {
+                    (_, _, true) => 2,
+                    (_, true, _) => 1,
+                    (true, _, _) => 0,
+                    _ => EMPTY,
+                };
+            }
+            if self.0[j] != EMPTY {
+                return Ok((j, self.0[j]));
+            }
+        }
+        Ok((self.0.len(), EMPTY))
     }
 }
 
@@ -578,6 +626,56 @@ impl Order {
             self.last = Some(s.last);
         }
         Ok(())
+    }
+}
+
+// ---- strings ---------------------------------------------------------------
+
+/// String `i` of a block's string table. An index outside the table, or a
+/// string that is not UTF-8, is damage.
+pub fn string<K: TryInto<usize> + Copy + std::fmt::Display>(st: &[Vec<u8>], i: K) -> Result<&str> {
+    let Some(s) = i.try_into().ok().and_then(|k| st.get(k)) else {
+        bail!("damaged: string {i} is outside the string table of {} strings", st.len());
+    };
+    std::str::from_utf8(s).map_err(|_| anyhow::anyhow!("damaged: string {i} of the string table is not UTF-8"))
+}
+
+/// The tags of an element, from the string table indexes `raw` gives.
+/// `osmpbf`'s own tag iterators stop at the first index outside the table
+/// or string that is not UTF-8, and so drop that tag and every tag after
+/// it without a word. Here either is an error, as are more keys than
+/// values.
+pub struct Tags<'a, I> {
+    st: &'a [Vec<u8>],
+    raw: I,
+    /// Keys not read yet.
+    left: usize,
+}
+
+pub fn tags<'a, I, K>(st: &'a [Vec<u8>], raw: I) -> Tags<'a, I>
+where
+    I: ExactSizeIterator<Item = (K, K)>,
+{
+    Tags { st, left: raw.len(), raw }
+}
+
+impl<'a, I, K> Iterator for Tags<'a, I>
+where
+    I: Iterator<Item = (K, K)>,
+    K: TryInto<usize> + Copy + std::fmt::Display,
+{
+    type Item = Result<(&'a str, &'a str)>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let Some((k, v)) = self.raw.next() else {
+            if self.left == 0 {
+                return None;
+            }
+            self.left = 0;
+            return Some(Err(anyhow::anyhow!("damaged: an element has more tag keys than values")));
+        };
+        self.left = self.left.saturating_sub(1);
+        Some(string(self.st, k).and_then(|k| Ok((k, string(self.st, v)?))))
     }
 }
 
@@ -786,7 +884,7 @@ pub mod testpbf {
         field(no, &b)
     }
 
-    fn int(no: u64, v: u64) -> Vec<u8> {
+    pub fn int(no: u64, v: u64) -> Vec<u8> {
         let mut b = Vec::new();
         put_u(&mut b, no << 3);
         put_u(&mut b, v);
@@ -864,6 +962,57 @@ pub mod testpbf {
             g.extend(field(4, &r));
         }
         block(g)
+    }
+
+    /// A block of one group over the given string table.
+    pub fn block_of(strings: &[&[u8]], group: Vec<u8>) -> Vec<u8> {
+        let st: Vec<u8> = strings.iter().flat_map(|s| field(1, s)).collect();
+        let mut b = field(1, &st);
+        b.extend(field(2, &group));
+        b
+    }
+
+    /// A block without elements: a string table and nothing else.
+    pub fn empty_block() -> Vec<u8> {
+        field(1, &field(1, b""))
+    }
+
+    /// A block of one group that holds a changeset and no elements.
+    pub fn changeset_block() -> Vec<u8> {
+        let mut b = empty_block();
+        b.extend(field(2, &field(5, &int(1, 1))));
+        b
+    }
+
+    /// The group of one way of node 1 with the given tags, as string table
+    /// indexes.
+    pub fn tagged_way(id: i64, keys: &[u64], vals: &[u64]) -> Vec<u8> {
+        let mut w = int(1, id as u64);
+        w.extend(packed(2, keys.iter().copied()));
+        w.extend(packed(3, vals.iter().copied()));
+        w.extend(packed(8, [zigzag(1)]));
+        field(3, &w)
+    }
+
+    /// The group of one relation with node 1 as member and the given tags.
+    pub fn tagged_relation(id: i64, keys: &[u64], vals: &[u64]) -> Vec<u8> {
+        let mut r = int(1, id as u64);
+        r.extend(packed(2, keys.iter().copied()));
+        r.extend(packed(3, vals.iter().copied()));
+        r.extend(packed(8, [0]));
+        r.extend(packed(9, [zigzag(1)]));
+        r.extend(packed(10, [0]));
+        field(4, &r)
+    }
+
+    /// The group of one dense node 1 with the given `keys_vals`, the index
+    /// list that ends the node's tags with 0.
+    pub fn tagged_dense(keys_vals: &[i64]) -> Vec<u8> {
+        let mut d = packed(1, [zigzag(1)]);
+        d.extend(packed(8, [zigzag(20)]));
+        d.extend(packed(9, [zigzag(10)]));
+        d.extend(packed(10, keys_vals.iter().map(|&v| v as u64)));
+        field(2, &d)
     }
 
     pub fn header() -> Vec<u8> {
@@ -1022,6 +1171,49 @@ mod tests {
         bad[n - 5] ^= 0xff;
         assert!(open_err("zstd-damaged", &bad).contains("damaged"));
         std::fs::remove_dir_all(dir("refused")).ok();
+    }
+
+    /// A panic in the PBF reader is reported as damage, a panic elsewhere
+    /// as a bug. Before, every panic under `guarded` blamed the input.
+    #[test]
+    fn panics_name_their_cause() {
+        let e = format!("{:#}", guarded(|| -> Result<()> { panic!("boom") }).unwrap_err());
+        assert!(e.contains("internal error") && e.contains("boom") && !e.contains("damaged"), "{e}");
+        assert!(in_reader("/home/u/.cargo/registry/src/index.crates.io-1/osmpbf-0.3.8/src/elements.rs"));
+        assert!(in_reader("/home/u/.cargo/registry/src/index.crates.io-1/protobuf-3.7.2/src/enums.rs"));
+        assert!(!in_reader("src/build.rs"));
+        // A member type out of range makes `osmpbf` panic.
+        let p = write(&dir("panic"), "type.pbf", &plain(&[relations(&[(1, vec![(7, 1)])])]));
+        let idx = PbfIndex::open(&p).unwrap();
+        let e = idx.unordered(0..idx.blobs.len(), |b| {
+            for g in b.groups() {
+                for r in g.relations() {
+                    for m in r.members() {
+                        let _ = m.member_id;
+                    }
+                }
+            }
+            Ok(())
+        });
+        let e = format!("{:#}", e.unwrap_err());
+        assert!(e.contains("damaged: the PBF reader failed"), "{e}");
+        std::fs::remove_dir_all(dir("panic")).ok();
+    }
+
+    /// Tags are read from the string table strictly: an index outside it
+    /// or a string that is not UTF-8 is an error.
+    #[test]
+    fn strict_tags() {
+        let st: Vec<Vec<u8>> = [&b""[..], b"a", b"b", b"c", b"\xff\xfe"].iter().map(|s| s.to_vec()).collect();
+        let read = |pairs: &[(u32, u32)]| -> Result<Vec<(String, String)>> {
+            tags(&st, pairs.iter().copied()).map(|t| t.map(|(k, v)| (k.to_string(), v.to_string()))).collect()
+        };
+        assert_eq!(read(&[(1, 3), (2, 3)]).unwrap(), [("a".into(), "c".into()), ("b".into(), "c".into())]);
+        let err = |pairs: &[(u32, u32)]| format!("{:#}", read(pairs).unwrap_err());
+        assert!(err(&[(1, 3), (4, 3), (2, 3)]).contains("not UTF-8"));
+        assert!(err(&[(1, 3), (99, 3)]).contains("outside the string table"));
+        assert!(err(&[(1, 99)]).contains("outside the string table"));
+        assert!(string(&st, -1i32).is_err());
     }
 
     /// Damaged files give errors, never a panic, also while their elements

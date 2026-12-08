@@ -5,7 +5,7 @@ use crate::batch::Batch;
 use crate::block::{Decoder, M_ALL};
 use crate::pbf::PbfIndex;
 use crate::store::Store;
-use anyhow::Result;
+use anyhow::{Context, Result};
 use osmpbf::RelMemberType;
 use rayon::prelude::*;
 use std::path::Path;
@@ -514,8 +514,11 @@ pub fn digest_pbf(path: &Path, list: bool) -> Result<(Digest, Vec<(u8, i64, u128
                     i.uid as u32,
                     i.user.as_bytes(),
                 );
-                c.u32(n.tags().count() as u32);
-                for (k, v) in n.tags() {
+                let t = crate::pbf::tags(block.raw_stringtable(), n.raw_tags())
+                    .collect::<Result<Vec<_>>>()
+                    .with_context(|| format!("node {}: tags", n.id()))?;
+                c.u32(t.len() as u32);
+                for (k, v) in t {
                     c.bytes(k.as_bytes());
                     c.bytes(v.as_bytes());
                 }
@@ -532,10 +535,13 @@ pub fn digest_pbf(path: &Path, list: bool) -> Result<(Digest, Vec<(u8, i64, u128
                     (i.milli_timestamp().unwrap_or(0) / 1000) as u32,
                     i.changeset().unwrap_or(0) as u32,
                     i.uid().unwrap_or(0) as u32,
-                    i.user().and_then(|u| u.ok()).unwrap_or("").as_bytes(),
+                    i.user().transpose().context("user name")?.unwrap_or("").as_bytes(),
                 );
-                c.u32(n.tags().count() as u32);
-                for (k, v) in n.tags() {
+                let t = crate::pbf::tags(block.raw_stringtable(), n.raw_tags())
+                    .collect::<Result<Vec<_>>>()
+                    .with_context(|| format!("node {}: tags", n.id()))?;
+                c.u32(t.len() as u32);
+                for (k, v) in t {
                     c.bytes(k.as_bytes());
                     c.bytes(v.as_bytes());
                 }
@@ -552,10 +558,13 @@ pub fn digest_pbf(path: &Path, list: bool) -> Result<(Digest, Vec<(u8, i64, u128
                     (i.milli_timestamp().unwrap_or(0) / 1000) as u32,
                     i.changeset().unwrap_or(0) as u32,
                     i.uid().unwrap_or(0) as u32,
-                    i.user().and_then(|u| u.ok()).unwrap_or("").as_bytes(),
+                    i.user().transpose().context("user name")?.unwrap_or("").as_bytes(),
                 );
-                c.u32(w.tags().count() as u32);
-                for (k, v) in w.tags() {
+                let t = crate::pbf::tags(block.raw_stringtable(), w.raw_tags())
+                    .collect::<Result<Vec<_>>>()
+                    .with_context(|| format!("way {}: tags", w.id()))?;
+                c.u32(t.len() as u32);
+                for (k, v) in t {
                     c.bytes(k.as_bytes());
                     c.bytes(v.as_bytes());
                 }
@@ -587,10 +596,13 @@ pub fn digest_pbf(path: &Path, list: bool) -> Result<(Digest, Vec<(u8, i64, u128
                     (i.milli_timestamp().unwrap_or(0) / 1000) as u32,
                     i.changeset().unwrap_or(0) as u32,
                     i.uid().unwrap_or(0) as u32,
-                    i.user().and_then(|u| u.ok()).unwrap_or("").as_bytes(),
+                    i.user().transpose().context("user name")?.unwrap_or("").as_bytes(),
                 );
-                c.u32(r.tags().count() as u32);
-                for (k, v) in r.tags() {
+                let t = crate::pbf::tags(block.raw_stringtable(), r.raw_tags())
+                    .collect::<Result<Vec<_>>>()
+                    .with_context(|| format!("relation {}: tags", r.id()))?;
+                c.u32(t.len() as u32);
+                for (k, v) in t {
                     c.bytes(k.as_bytes());
                     c.bytes(v.as_bytes());
                 }
@@ -602,7 +614,7 @@ pub fn digest_pbf(path: &Path, list: bool) -> Result<(Digest, Vec<(u8, i64, u128
                         RelMemberType::Relation => 2,
                     });
                     c.i64(m.member_id);
-                    c.bytes(m.role().unwrap_or("").as_bytes());
+                    c.bytes(m.role().context("member role")?.as_bytes());
                 }
                 note(&mut d, 2, r.id(), &c);
             }

@@ -392,3 +392,24 @@ pub fn readers(path: &Path, data: &File) -> Result<Vec<(u64, u64)>> {
     release(s);
     Ok(v?.into_iter().map(|(_, g, p)| (g, p)).collect())
 }
+
+/// Whether a lock file of the data file `data` (open at `path`) exists,
+/// naming its device and inode: Mosaic has opened this very file to write
+/// it. Nothing is created.
+pub fn names(path: &Path, data: &File) -> bool {
+    use std::os::unix::fs::FileExt;
+    let Ok(md) = data.metadata() else {
+        return false;
+    };
+    let key = (md.dev(), md.ino());
+    candidates(path, key).into_iter().any(|p| {
+        let mut h = [0u8; 32];
+        let Ok(f) = File::open(p) else {
+            return false;
+        };
+        f.read_exact_at(&mut h, 0).is_ok()
+            && &h[..8] == MAGIC
+            && h[16..24] == key.0.to_le_bytes()
+            && h[24..32] == key.1.to_le_bytes()
+    })
+}
