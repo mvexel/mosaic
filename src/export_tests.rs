@@ -71,10 +71,13 @@ fn tags(rng: &mut Rng, most: u64) -> Vec<(String, String)> {
     let n = rng.below(most + 1);
     let mut t: Vec<(String, String)> = (0..n)
         .map(|i| {
-            let k = match rng.below(4) {
+            let k = match rng.below(5) {
                 0 => format!("name:{i}"),
                 1 => "highway".to_string(),
                 2 => format!("k=é{i}"),
+                // Index 0 ends the tags of a dense node; an empty key may
+                // not have it.
+                3 => String::new(),
                 _ => format!("note{i}"),
             };
             let v = match rng.below(5) {
@@ -417,7 +420,11 @@ fn round_trip(meta: bool) {
         [bb.left, bb.bottom, bb.right, bb.top],
         [-111.9, 37.0, -109.0, 42.0]
     );
-    assert_eq!(h.osmosis_replication_sequence_number(), Some(7_404_200));
+    // Apply keeps the sequence number of the source, which no longer
+    // describes the data: the header leaves it out.
+    assert!(store.sb.generation > 1);
+    assert_eq!(store.sb.repl_seq, 7_404_200);
+    assert_eq!(h.osmosis_replication_sequence_number(), None);
     assert_eq!(
         h.osmosis_replication_base_url(),
         Some("https://planet.openstreetmap.org/replication/minute")
@@ -457,6 +464,36 @@ fn export_reads_back_with_metadata() {
 #[test]
 fn export_reads_back_without_metadata() {
     round_trip(false);
+}
+
+/// A file as built carries the sequence number of its source to the
+/// header. Once a change is applied, the header leaves it out and keeps
+/// the timestamp and the base URL.
+#[test]
+fn the_header_drops_the_sequence_number_after_an_apply() {
+    let dir = scratch("seq");
+    let mut store = file(&dir, &[], true);
+    store.sb.repl_ts = 1_769_300_000;
+    assert_eq!(store.sb.generation, 1);
+    let out = dir.join("built.osm.pbf");
+    export_with(&store, &out, 2);
+    let h = header(&out);
+    assert_eq!(h.osmosis_replication_sequence_number(), Some(7_404_200));
+    assert_eq!(h.osmosis_replication_timestamp(), Some(1_769_300_000));
+
+    let mut c = elements(1).swap_remove(0);
+    c.ts = 1_796_000_000;
+    Applier::new(&mut store).unwrap().apply(&[c]).unwrap();
+    let out = dir.join("applied.osm.pbf");
+    export_with(&store, &out, 2);
+    let h = header(&out);
+    assert_eq!(h.osmosis_replication_sequence_number(), None);
+    assert_eq!(h.osmosis_replication_timestamp(), Some(1_796_000_000));
+    assert_eq!(
+        h.osmosis_replication_base_url(),
+        Some("https://planet.openstreetmap.org/replication/minute")
+    );
+    std::fs::remove_dir_all(&dir).ok();
 }
 
 /// An export reads the generation it opened, whatever a writer commits

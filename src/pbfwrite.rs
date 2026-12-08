@@ -15,10 +15,12 @@ use anyhow::{Context, Result};
 use flate2::write::ZlibEncoder;
 use flate2::Compression;
 use std::collections::HashMap;
+use std::ffi::{c_char, CString};
 use std::fs::File;
 use std::io::{BufWriter, Write};
-use std::path::Path;
-use std::sync::Mutex;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicPtr, Ordering};
+use std::sync::{Mutex, Once};
 
 fn pv(buf: &mut Vec<u8>, mut v: u64) {
     while v >= 0x80 {
@@ -54,6 +56,9 @@ fn field_varint(buf: &mut Vec<u8>, field: u32, v: u64) {
 struct Table<'a> {
     slots: &'a mut Vec<u32>,
     order: Vec<u32>,
+    /// Index of the empty string as a key of a dense node; zero until
+    /// one is used.
+    empty_key: u32,
 }
 
 impl<'a> Table<'a> {
@@ -64,7 +69,21 @@ impl<'a> Table<'a> {
         Table {
             slots,
             order: vec![0],
+            empty_key: 0,
         }
+    }
+    /// The index of a key of a dense node. Index 0 ends the tags of a
+    /// node there, so an empty key gets an index of its own.
+    #[inline]
+    fn dense_key(&mut self, sid: u32) -> u32 {
+        if sid != 0 {
+            return self.get(sid);
+        }
+        if self.empty_key == 0 {
+            self.empty_key = self.order.len() as u32;
+            self.order.push(0);
+        }
+        self.empty_key
     }
     #[inline]
     fn get(&mut self, sid: u32) -> u32 {
@@ -119,11 +138,18 @@ pub struct PbfHeader {
 
 impl PbfHeader {
     /// The header of a PBF written from a whole Mosaic file.
+    ///
+    /// A build commits once, so a file of a later generation has had
+    /// changes applied. Apply moves the replication timestamp and keeps
+    /// the sequence number of the source, which then names an older state
+    /// than the data. The header leaves such a number out. The timestamp
+    /// and the base URL stay: a replication client finds the sequence
+    /// number from them.
     pub fn of(sb: &Super) -> PbfHeader {
         PbfHeader {
             meta: sb.has_metadata(),
             bbox: (!sb.bbox.is_empty()).then_some(sb.bbox),
-            repl_seq: sb.repl_seq,
+            repl_seq: if sb.generation <= 1 { sb.repl_seq } else { 0 },
             repl_ts: sb.repl_ts,
             repl_url: sb.repl_url.clone(),
         }
@@ -153,7 +179,7 @@ fn primitive_block(b: &Batch, kind: u8, rows: &[u32], meta: bool, slots: &mut Ve
                 pv(&mut lons, zz(b.n_lon[r] as i64 - plon));
                 plon = b.n_lon[r] as i64;
                 for i in b.n_tag[r].range() {
-                    pv(&mut kv, st.get(b.nt_key[i]) as u64);
+                    pv(&mut kv, st.dense_key(b.nt_key[i]) as u64);
                     pv(&mut kv, st.get(b.nt_val[i]) as u64);
                     any_tags = true;
                 }
@@ -441,6 +467,9 @@ pub struct PbfSink {
     rows: Mutex<HashMap<u64, u64>>,
     /// Deflate level of the blobs; none to store them as they are.
     zlib: Option<u32>,
+    /// `GROUP_ROWS` and `WRITE_WINDOW`; tests lower them.
+    group_rows: u64,
+    window: u64,
 }
 
 /// Heap the buffers of all threads may hold before they are spilled.
@@ -458,7 +487,17 @@ impl PbfSink {
             workers: Workers::new(SPILL_BUDGET)?,
             rows: Mutex::new(HashMap::new()),
             zlib: Some(6),
+            group_rows: GROUP_ROWS,
+            window: WRITE_WINDOW,
         })
+    }
+
+    /// Smaller groups and window, so that a small test has many groups in
+    /// flight.
+    #[cfg(test)]
+    fn limits(mut self, group_rows: u64, window: u64) -> PbfSink {
+        (self.group_rows, self.window) = (group_rows, window);
+        self
     }
 
     /// Deflate the blobs at this zlib level (0 to 9), or store them
@@ -528,7 +567,10 @@ impl PbfSink {
     ///
     /// A device or a pipe is written in place. A file is written under
     /// another name and renamed when it is complete, so a failed export
-    /// leaves no file that looks like a PBF.
+    /// leaves no file that looks like a PBF. The other name holds the
+    /// process ID, so two exports to one output do not share it, and
+    /// SIGINT, SIGTERM or SIGHUP remove it. A symbolic link is followed:
+    /// the file it names is replaced, and the link stays.
     pub fn finish(self, out: &Path) -> Result<[u64; 3]> {
         if out == Path::new("-") {
             let stdout = std::io::stdout();
@@ -541,9 +583,11 @@ impl PbfSink {
                 .with_context(|| format!("open {}", out.display()))?;
             return self.write(&mut BufWriter::with_capacity(1 << 20, f));
         }
+        let out = &follow_links(out);
         let mut part = out.as_os_str().to_owned();
-        part.push(".partial");
-        let part = std::path::PathBuf::from(part);
+        part.push(format!(".{}.partial", std::process::id()));
+        let part = PathBuf::from(part);
+        let _guard = Partial::register(&part);
         let res = File::create(&part)
             .with_context(|| format!("create {}", part.display()))
             .and_then(|f| self.write(&mut BufWriter::with_capacity(1 << 20, f)));
@@ -571,6 +615,8 @@ impl PbfSink {
             workers,
             rows,
             zlib,
+            group_rows,
+            window,
         } = self;
         workers.flush_all(&spill)?;
         // The buffers keep their capacity after a flush.
@@ -584,7 +630,7 @@ impl PbfSink {
         for (key, chunks) in &parts {
             let kind = (key >> 48) as u8;
             match groups.last_mut() {
-                Some(g) if g.kind == kind && in_last < GROUP_ROWS => g.chunks.push(chunks),
+                Some(g) if g.kind == kind && in_last < group_rows => g.chunks.push(chunks),
                 _ => {
                     groups.push(Group {
                         kind,
@@ -603,8 +649,8 @@ impl PbfSink {
         in_order(
             &groups,
             Window {
-                active: WRITE_WINDOW,
-                waiting: 2 * WRITE_WINDOW,
+                active: window,
+                waiting: 2 * window,
             },
             |g| {
                 g.chunks
@@ -622,6 +668,100 @@ impl PbfSink {
         )?;
         f.flush().context("flush")?;
         Ok(counts)
+    }
+}
+
+/// The path a chain of symbolic links ends at; the path itself if it is
+/// not a link. The end need not exist.
+fn follow_links(path: &Path) -> PathBuf {
+    let mut p = path.to_path_buf();
+    // As many links as the kernel follows.
+    for _ in 0..40 {
+        let Ok(t) = std::fs::read_link(&p) else {
+            break;
+        };
+        // A relative target is relative to the directory of the link.
+        p = match p.parent() {
+            Some(d) => d.join(t),
+            None => t,
+        };
+    }
+    p
+}
+
+/// The partial output that a signal removes; null when there is none.
+static PARTIAL: AtomicPtr<c_char> = AtomicPtr::new(std::ptr::null_mut());
+
+/// Remove the partial output, then end the process by the signal as it
+/// would have ended without the handler. Only calls that are safe in a
+/// signal handler.
+extern "C" fn remove_partial(sig: libc::c_int) {
+    let p = PARTIAL.swap(std::ptr::null_mut(), Ordering::SeqCst);
+    // SAFETY: `p` is null or a leaked C string; unlink, signal and raise
+    // are async-signal-safe.
+    unsafe {
+        if !p.is_null() {
+            libc::unlink(p);
+        }
+        libc::signal(sig, libc::SIG_DFL);
+        libc::raise(sig);
+    }
+}
+
+/// While it lives, a signal that ends the process removes the partial
+/// output first. One partial output at a time is registered; the others
+/// are written without the guard.
+struct Partial(*mut c_char);
+
+impl Partial {
+    fn register(path: &Path) -> Partial {
+        static INSTALL: Once = Once::new();
+        INSTALL.call_once(|| {
+            for sig in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
+                // SAFETY: plain sigaction calls on a zeroed struct. A
+                // signal that is ignored or has a handler is left alone.
+                unsafe {
+                    let mut old: libc::sigaction = std::mem::zeroed();
+                    if libc::sigaction(sig, std::ptr::null(), &mut old) != 0
+                        || old.sa_sigaction != libc::SIG_DFL
+                    {
+                        continue;
+                    }
+                    let mut new: libc::sigaction = std::mem::zeroed();
+                    new.sa_sigaction = remove_partial as extern "C" fn(libc::c_int) as usize;
+                    libc::sigemptyset(&mut new.sa_mask);
+                    libc::sigaction(sig, &new, std::ptr::null_mut());
+                }
+            }
+        });
+        use std::os::unix::ffi::OsStrExt;
+        let Ok(c) = CString::new(path.as_os_str().as_bytes()) else {
+            return Partial(std::ptr::null_mut());
+        };
+        // Leaked: a handler may still hold it after the guard is gone.
+        let p = c.into_raw();
+        match PARTIAL.compare_exchange(std::ptr::null_mut(), p, Ordering::SeqCst, Ordering::SeqCst)
+        {
+            Ok(_) => Partial(p),
+            Err(_) => {
+                // SAFETY: `p` came from `into_raw` and nothing else has it.
+                drop(unsafe { CString::from_raw(p) });
+                Partial(std::ptr::null_mut())
+            }
+        }
+    }
+}
+
+impl Drop for Partial {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            let _ = PARTIAL.compare_exchange(
+                self.0,
+                std::ptr::null_mut(),
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            );
+        }
     }
 }
 
@@ -693,6 +833,226 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    fn no_header() -> PbfHeader {
+        PbfHeader {
+            meta: true,
+            bbox: None,
+            repl_seq: 0,
+            repl_ts: 0,
+            repl_url: String::new(),
+        }
+    }
+
+    /// Nodes in 40 buckets of 5000, then 70,000 ways in one bucket: more
+    /// than `GROUP_ROWS` of each type. Every fifth node has the empty key.
+    fn many() -> Batch {
+        let mut b = Batch::new();
+        let (name, x) = (b.strings.intern(b"name"), b.strings.intern(b"x"));
+        let user = b.strings.intern(b"u");
+        for i in 0..200_000i64 {
+            let id = ((i / 5000) << 24) + (i % 5000) * 3 + 1;
+            let meta = Meta {
+                version: 1,
+                ts: 1_700_000_000 + i as u32,
+                cs: i as u32,
+                uid: 7,
+                user,
+            };
+            b.push_node(id, i as i32, -(i as i32), meta);
+            match i % 5 {
+                0 => b.push_node_tag(0, x),
+                1 => {
+                    b.push_node_tag(0, 0);
+                    b.push_node_tag(name, x);
+                }
+                2 => b.push_node_tag(name, 0),
+                _ => {}
+            }
+        }
+        for id in 1..=70_000i64 {
+            b.push_way(id, Meta::default());
+            if id & 1 == 0 {
+                b.push_way_tag(0, x);
+            }
+            b.push_way_ref(id, 0, 0);
+        }
+        b
+    }
+
+    /// The elements of a PBF in file order: type, ID, tags.
+    type Read = Vec<(u8, i64, Vec<(String, String)>)>;
+
+    fn read(path: &Path) -> Read {
+        let own = |t: osmpbf::TagIter| -> Vec<(String, String)> {
+            t.map(|(k, v)| (k.to_string(), v.to_string())).collect()
+        };
+        let mut out = Vec::new();
+        osmpbf::ElementReader::from_path(path)
+            .unwrap()
+            .for_each(|e| match e {
+                osmpbf::Element::DenseNode(n) => out.push((
+                    0,
+                    n.id(),
+                    n.tags()
+                        .map(|(k, v)| (k.to_string(), v.to_string()))
+                        .collect(),
+                )),
+                osmpbf::Element::Way(w) => out.push((1, w.id(), own(w.tags()))),
+                _ => panic!("only nodes and ways were added"),
+            })
+            .unwrap();
+        out
+    }
+
+    /// Many groups in flight, a window that holds few of them, rows added
+    /// from many threads in any order: the bytes are those of one thread,
+    /// and they read back sorted, with each node's own tags.
+    #[test]
+    fn many_groups_are_written_in_order_whatever_the_threads() {
+        use rayon::prelude::*;
+        let dir = std::env::temp_dir().join(format!("mosaic-groups-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let b = many();
+        // Rows in a scrambled order.
+        let mut nodes: Vec<u32> = (0..b.n_id.len() as u32).collect();
+        let mut ways: Vec<u32> = (0..b.w_id.len() as u32).collect();
+        let mut x = 0x9e37_79b9_7f4a_7c15u64;
+        for v in [&mut nodes, &mut ways] {
+            for i in (1..v.len()).rev() {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                v.swap(i, (x % (i as u64 + 1)) as usize);
+            }
+        }
+        let mut want: Read = Vec::new();
+        let s = |sid: u32| String::from_utf8(b.strings.get(sid).to_vec()).unwrap();
+        for r in 0..b.n_id.len() {
+            let t = b.n_tag[r]
+                .range()
+                .map(|i| (s(b.nt_key[i]), s(b.nt_val[i])))
+                .collect();
+            want.push((0, b.n_id[r], t));
+        }
+        for r in 0..b.w_id.len() {
+            let t = b.w_tag[r]
+                .range()
+                .map(|i| (s(b.wt_key[i]), s(b.wt_val[i])))
+                .collect();
+            want.push((1, b.w_id[r], t));
+        }
+        want.sort();
+        for (name, rows, window) in [
+            ("real", GROUP_ROWS, WRITE_WINDOW),
+            ("small", 3000, 512 << 10),
+            ("oversize", 3000, 16 << 10),
+        ] {
+            let mut first: Option<Vec<u8>> = None;
+            for threads in [1, 3, 8] {
+                let pool = rayon::ThreadPoolBuilder::new()
+                    .num_threads(threads)
+                    .build()
+                    .unwrap();
+                let out = dir.join(format!("{name}{threads}.osm.pbf"));
+                let counts = pool.install(|| {
+                    let sink = PbfSink::new(&dir, no_header())
+                        .unwrap()
+                        .limits(rows, window);
+                    nodes
+                        .par_chunks(777)
+                        .for_each(|c| sink.add(&b, c, &[], &[]).unwrap());
+                    ways.par_chunks(555)
+                        .for_each(|c| sink.add(&b, &[], c, &[]).unwrap());
+                    sink.finish(&out).unwrap()
+                });
+                assert_eq!(counts, [200_000, 70_000, 0]);
+                let bytes = std::fs::read(&out).unwrap();
+                match &first {
+                    None => {
+                        assert!(read(&out) == want, "{name}: not the elements added");
+                        first = Some(bytes);
+                    }
+                    Some(f) => assert!(*f == bytes, "{name}: {threads} threads differ from 1"),
+                }
+            }
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// An empty key on a node is a tag of that node, not the end of its
+    /// tags.
+    #[test]
+    fn an_empty_key_stays_on_its_node() {
+        let dir = std::env::temp_dir().join(format!("mosaic-emptykey-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut b = Batch::new();
+        let (a, name, x) = (
+            b.strings.intern(b"a"),
+            b.strings.intern(b"name"),
+            b.strings.intern(b"x"),
+        );
+        b.push_node(1, 10, 10, Meta::default());
+        b.push_node_tag(0, a);
+        b.push_node(2, 20, 20, Meta::default());
+        b.push_node(3, 30, 30, Meta::default());
+        b.push_node_tag(0, 0);
+        b.push_node_tag(name, x);
+        let sink = PbfSink::new(&dir, no_header()).unwrap();
+        sink.add(&b, &[0, 1, 2], &[], &[]).unwrap();
+        let out = dir.join("ek.osm.pbf");
+        sink.finish(&out).unwrap();
+        let t = |v: &[(&str, &str)]| -> Vec<(String, String)> {
+            v.iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect()
+        };
+        assert_eq!(
+            read(&out),
+            vec![
+                (0, 1, t(&[("", "a")])),
+                (0, 2, t(&[])),
+                (0, 3, t(&[("", ""), ("name", "x")])),
+            ]
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// An output that is a symbolic link is written to the file the link
+    /// names; the link stays. Nothing is left beside the output.
+    #[test]
+    fn a_link_as_output_is_followed() {
+        let dir = std::env::temp_dir().join(format!("mosaic-pbflink-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("real")).unwrap();
+        let target = dir.join("real/target.osm.pbf");
+        std::fs::write(&target, b"").unwrap();
+        let link = dir.join("link.osm.pbf");
+        std::os::unix::fs::symlink("real/target.osm.pbf", &link).unwrap();
+        // A link to a link to a file that is not there yet.
+        let dangling = dir.join("dangling.osm.pbf");
+        std::os::unix::fs::symlink("link2.osm.pbf", &dangling).unwrap();
+        std::os::unix::fs::symlink("real/new.osm.pbf", dir.join("link2.osm.pbf")).unwrap();
+        let mut b = Batch::new();
+        b.push_node(1, 10, 10, Meta::default());
+        for out in [&link, &dangling] {
+            let sink = PbfSink::new(&dir, no_header()).unwrap();
+            sink.add(&b, &[0], &[], &[]).unwrap();
+            sink.finish(out).unwrap();
+            assert!(std::fs::symlink_metadata(out).unwrap().is_symlink());
+            assert_eq!(read(out).len(), 1);
+        }
+        assert!(std::fs::metadata(&target).unwrap().len() > 0);
+        assert!(std::fs::metadata(dir.join("real/new.osm.pbf"))
+            .unwrap()
+            .is_file());
+        let mut names: Vec<String> = std::fs::read_dir(dir.join("real"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        assert_eq!(names, ["new.osm.pbf", "target.osm.pbf"]);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     /// 8000 relations of 500 members whose IDs jump far apart take more
     /// than the 32 MiB a PrimitiveBlock may hold. They must be cut into
     /// several blocks that a reader accepts.
@@ -719,10 +1079,7 @@ mod tests {
 
         let header = PbfHeader {
             meta: false,
-            bbox: None,
-            repl_seq: 0,
-            repl_ts: 0,
-            repl_url: String::new(),
+            ..no_header()
         };
         let sink = PbfSink::new(&dir, header).unwrap();
         sink.add(&b, &[], &[], &rows).unwrap();

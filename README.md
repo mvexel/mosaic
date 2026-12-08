@@ -27,7 +27,8 @@ mosaic build input.osm.pbf out.mosaic [--tmp DIR] [--block-weight N]
 
 # Write every element back to a sorted PBF. `-` writes to standard output.
 # The header carries the bounding box and the replication fields of the
-# file. The bytes do not depend on the number of threads.
+# file. After an apply it leaves out the sequence number, which apply does
+# not move. The bytes do not depend on the number of threads.
 mosaic export out.mosaic back.osm.pbf [--compression zlib|zlib:N|none] [--tmp DIR]
 
 # Extract a bounding box to a PBF (the rule of osmium's complete_ways).
