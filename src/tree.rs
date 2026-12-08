@@ -1221,7 +1221,7 @@ mod tests {
             };
             for _ in 0..ins {
                 // Clustered keys, as tiles are, and a few far ones.
-                let k = if rng.next() % 10 == 0 {
+                let k = if rng.next().is_multiple_of(10) {
                     rng.next() as u128 * rng.next() as u128
                 } else {
                     (rng.next() % 50_000) as u128 * 1000
@@ -1379,7 +1379,7 @@ mod tests {
                 Tile::new(z, (rng.next() % n) as u32, (rng.next() % n) as u32)
             }
         };
-        if rng.next() % 4 == 0 {
+        if rng.next().is_multiple_of(4) {
             t.with_part((rng.next() % 70_000).min(65_535) as u16)
         } else {
             t
@@ -1439,7 +1439,7 @@ mod tests {
         for round in 0..6u64 {
             for _ in 0..3000 {
                 let k = key(&mut rng);
-                if rng.next() % 3 == 0 {
+                if rng.next().is_multiple_of(3) {
                     assert_eq!(t.remove(k).unwrap(), model.remove(&k));
                 } else {
                     let v = random_tile(&mut rng);

@@ -244,6 +244,13 @@ Status:
   ID map and other metadata per commit of 90 + 409, 141 + 496 and
   229 + 687 KiB and files of 21.17, 21.00 and 20.94 GiB, at the same
   speed: the defaults stay 2 KiB leaves and 4 KiB inner nodes.
+- Phase 5: done. On the US against phase 4: the same blocks, file size
+  and bytes per commit; scans and extracts unchanged; commit 18 to 21 ms
+  (the lock file is read at every commit). On California an export that ran
+  while 24 diffs were applied returned the data from before them, verify
+  was consistent before and after, and the reader's slot was gone at the
+  end. Reader test: a reader pinned across 100 commits reads the same
+  extents; a killed reader stops counting; a second writer is refused.
 
 1. Superblock v1, feature bits, extent envelope, block v2 with checksums,
    `NO_METADATA`, limits enforced at build. Determinism fixes and the

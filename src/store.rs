@@ -13,7 +13,7 @@ use crate::tile::{BBox, Tile};
 use crate::space::{self, Allocator};
 use crate::tree::{NodeWriter, Tree};
 use crate::varint::{put_i, put_u, Rd};
-use anyhow::{bail, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::os::unix::fs::FileExt;
@@ -912,7 +912,15 @@ impl IdMapBuilder {
 
 // ---- store -----------------------------------------------------------------
 
+/// How a store takes part in the lock file.
+pub enum Role {
+    Reader(crate::lock::Pin),
+    Writer(crate::lock::Writer),
+}
+
 pub struct Store {
+    path: std::path::PathBuf,
+    role: Role,
     src: Arc<Source>,
     pub sb: Super,
     pub dir: Directory,
@@ -963,12 +971,20 @@ impl Store {
             .read(true)
             .write(true)
             .create(true)
-            .truncate(true)
+            .truncate(false)
             .open(path)
             .with_context(|| format!("create {}", path.display()))?;
+        // Truncating is reuse of everything: not while anyone reads.
+        let w = crate::lock::Writer::acquire(path, &file)?;
+        if let Some(g) = w.oldest_reader()? {
+            bail!("{} is being read (generation {g}); not replacing it", path.display());
+        }
+        file.set_len(0).with_context(|| format!("truncate {}", path.display()))?;
         let alloc = Allocator::new(DATA_START / UNIT, 1);
         let src = Arc::new(Source::new(file, false)?);
         Ok(Store {
+            path: path.to_path_buf(),
+            role: Role::Writer(w),
             dir: Directory::new(Tree::empty(K_DIR_NODE, src.clone())),
             idmaps: [0, 1, 2].map(|_| Tree::empty(K_IDMAP_NODE, src.clone())),
             refs: Tree::empty(K_REFS_NODE, src.clone()),
@@ -993,12 +1009,8 @@ impl Store {
         })
     }
 
-    pub fn open(path: &Path, writable: bool) -> Result<Store> {
-        let file = OpenOptions::new()
-            .read(true)
-            .write(writable)
-            .open(path)
-            .with_context(|| format!("open {}", path.display()))?;
+    /// The newer of the two superblocks.
+    fn read_super(file: &File, path: &Path) -> Result<Super> {
         let mut best: Option<Super> = None;
         for slot in 0..2u64 {
             let mut buf = vec![0u8; SB_SIZE as usize];
@@ -1031,7 +1043,30 @@ impl Store {
                 ),
             }
         }
-        let sb = best.with_context(|| format!("{}: not a Mosaic file, or no valid superblock", path.display()))?;
+        best.with_context(|| format!("{}: not a Mosaic file, or no valid superblock", path.display()))
+    }
+
+    pub fn open(path: &Path, writable: bool) -> Result<Store> {
+        let file = OpenOptions::new()
+            .read(true)
+            .write(writable)
+            .open(path)
+            .with_context(|| format!("open {}", path.display()))?;
+        // A writer locks out other writers before it reads the superblock;
+        // a reader pins the generation it reads.
+        let (role, sb) = if writable {
+            let w = crate::lock::Writer::acquire(path, &file)?;
+            (Role::Writer(w), Store::read_super(&file, path)?)
+        } else {
+            let mut sb = None;
+            let pin = crate::lock::Pin::new(path, &file, || {
+                let s = Store::read_super(&file, path)?;
+                let g = s.generation;
+                sb = Some(s);
+                Ok(g)
+            })?;
+            (Role::Reader(pin), sb.unwrap())
+        };
         if writable && sb.ro_compat & !KNOWN_RO_COMPAT != 0 {
             bail!(
                 "{} uses format features this program can read but not write (ro_compat {:#x})",
@@ -1052,6 +1087,8 @@ impl Store {
         let (r, h) = sb.roots[ROOT_REFS];
         let refs = Tree::open(K_REFS_NODE, src.clone(), r, h).context("reference tree")?;
         let mut s = Store {
+            path: path.to_path_buf(),
+            role,
             src,
             sb,
             dir,
@@ -1114,9 +1151,9 @@ impl Store {
                 self.sb.file_end
             );
         }
-        // No reader keeps an older generation (yet): what the last commit
-        // released is free.
-        a.retire(self.sb.generation + 1);
+        // What the last commits released is free unless a reader still
+        // uses a generation from before them.
+        a.retire(self.retire_below()?);
         a.committed(self.sb.generation);
         self.alloc = a;
         Ok(())
@@ -1433,7 +1470,61 @@ impl Store {
             self.src.file.sync_data().context("sync superblock")?;
         }
         self.alloc.committed(self.sb.generation);
-        self.alloc.retire(self.sb.generation + 1);
+        let below = self.retire_below()?;
+        self.alloc.retire(below);
+        Ok(())
+    }
+
+    /// The bound for `Allocator::retire`: generations below it are no
+    /// longer in use.
+    fn retire_below(&self) -> Result<u64> {
+        match &self.role {
+            Role::Writer(w) => w.retire_below(self.sb.generation),
+            Role::Reader(_) => Ok(self.sb.generation + 1),
+        }
+    }
+
+    /// The oldest generation a reader uses (a writer's view).
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn oldest_reader(&self) -> Result<Option<u64>> {
+        match &self.role {
+            Role::Writer(w) => w.oldest_reader(),
+            Role::Reader(p) => Ok(Some(p.gen)),
+        }
+    }
+
+    /// (generation, pid) of the file's registered readers.
+    pub fn readers(&self) -> Result<Vec<(u64, u64)>> {
+        crate::lock::readers(&self.path, &self.src.file)
+    }
+
+    /// Move a reader to the newest generation. Returns whether it changed.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn refresh(&mut self) -> Result<bool> {
+        ensure!(matches!(self.role, Role::Reader(_)), "refresh is for readers");
+        if Store::read_super(&self.src.file, &self.path)?.generation == self.sb.generation {
+            return Ok(false);
+        }
+        // The new store pins before the old one lets go.
+        *self = Store::open(&self.path, false)?;
+        Ok(true)
+    }
+
+    /// End of a read: an error if the reader was not registered in the
+    /// lock file and a commit was made while it read, since the commit may
+    /// have reused extents of its generation.
+    pub fn finish_read(&self) -> Result<()> {
+        if let Role::Reader(p) = &self.role {
+            let newest = Store::read_super(&self.src.file, &self.path)?.generation;
+            if !p.still_valid(newest) {
+                bail!(
+                    "{}: the file was changed while it was read (generation {} to {newest}), and no lock file \
+                     could be used to hold the generation; repeat the read, or set MOSAIC_LOCK_DIR",
+                    self.path.display(),
+                    p.gen
+                );
+            }
+        }
         Ok(())
     }
 }

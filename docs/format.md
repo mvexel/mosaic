@@ -408,10 +408,58 @@ committed bytes, which the previous superblock does not cover. The record
 or snapshot written in step 1 already describes the state after the commit.
 Free extents are coalesced and allocated best-fit.
 
-A reader that opened the file before a commit keeps a consistent view for as
-long as the extents of its generation are not reused. The prototype has one
-writer and does not yet track readers; a reader table (oldest generation in
-use) is the missing piece for concurrent use.
+### Readers and the writer
+
+A reader that opened the file at generation G keeps a consistent view for
+as long as the extents of G are not reused. Extents released by commit g
+were in use at generation g − 1, so the writer makes them free only when
+no reader uses a generation below g. Readers say which generation they use
+in a lock file next to the data file, named after it with `.lock`
+appended:
+
+```
+header = magic "MOSAICLK"  version:u32 = 1  0:u32  device:u64  inode:u64
+         0{32}                      (the writer locks byte 32)
+slot   = generation:u64  pid:u64  nonce:u64  0:u64       (512 slots from byte 64)
+```
+
+Integers are little-endian; device and inode are those of the data file,
+and a header that names another file is rewritten. All fields are read and
+written as aligned 64-bit atomics through a shared mapping.
+
+- **Writer.** Holds a write lock on byte 32 for as long as it has the file
+  open; a second writer finds it taken and is refused. It takes the lock
+  before it reads the superblock. Creating a file (truncating it) is
+  refused while any reader is registered.
+- **Reader.** A process that reads takes a slot by write-locking the slot's
+  first byte without waiting (the first slot whose lock it gets), and
+  stores in the slot the oldest generation its open stores use (0: none).
+  A slot counts only while its lock is held; locks go away with the
+  process, so a reader that is killed stops counting at once.
+- **Pinning.** Read the newest generation G; store it in the slot; read the
+  newest generation again. If it is still G, every commit from then on
+  sees the slot; if not, a commit may have missed it, and the reader starts
+  over. The slot is written before anything but the superblock is read.
+- **Retiring.** After its superblock is written, the writer reads every
+  slot whose lock another process holds, and makes free the extents
+  released by commits up to min(oldest generation + 1, this generation + 1)
+  − 1. Opening the file for writing does the same.
+
+Locks are open-file-description locks on Linux and POSIX record locks
+elsewhere. A process keeps one descriptor of the lock file for all its
+stores, because closing any descriptor drops a process's POSIX locks. The
+table needs no durability: after a reboot there is no reader. The deferred
+extents are part of the free space in the data file, so they survive a
+restart of the writer.
+
+When no lock file can be opened for writing next to the data file (for a
+file on read-only media), `MOSAIC_LOCK_DIR` names a directory where the
+lock file is `mosaic-<device>-<inode>.lock`, in hexadecimal. Failing that,
+a reader is unregistered. It checks at the end of a read that the newest
+generation is still the one it read, and reports an error otherwise: a
+commit only reuses extents released by an earlier commit, so nothing it
+read was overwritten while the generation was still the newest. A writer
+needs a lock file. Network file systems are not supported.
 
 ## 6. Applying a diff
 
@@ -456,7 +504,6 @@ apply-changes`.
 
 ## 8. Limits of the prototype
 
-- One writer, no reader tracking (section 5).
 - Blocks are never merged. A region that loses most of its data keeps small
   blocks.
 - Element IDs must be at least 0 and below 2⁶²: files with negative IDs

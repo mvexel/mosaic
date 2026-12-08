@@ -13,6 +13,9 @@ mod block;
 mod build;
 mod envelope;
 mod extract;
+mod lock;
+#[cfg(test)]
+mod lock_tests;
 mod nodeidx;
 mod osc;
 mod pbf;
@@ -377,6 +380,7 @@ fn main() -> Result<()> {
             let anon = util::AnonPeak::start();
             let store = store::Store::open(&file, false)?;
             let t = scan::scan(&store, mask)?;
+            store.finish_read()?;
             println!("{t:?}");
             println!(
                 "scan: {:.2} s wall, {:.2} s cpu, peak RSS {:.0} MiB",
@@ -396,6 +400,7 @@ fn main() -> Result<()> {
             let t0 = Instant::now();
             let store = store::Store::open(&file, false)?;
             let t = scan::rings(&store)?;
+            store.finish_read()?;
             println!(
                 "{} multipolygon and boundary relations carry rings, {} of them with every way member in a ring; {} rings ({} inner) of {} vertices; {} rings are not closed",
                 t.relations, t.complete, t.rings, t.inner, t.vertices, t.open
@@ -433,6 +438,7 @@ fn main() -> Result<()> {
             let header = pbfwrite::PbfHeader::of(&store.sb);
             let sink = pbfwrite::PbfSink::new(&tmp_dir(tmp, &output), header)?;
             extract::export(&store, &sink)?;
+            store.finish_read()?;
             let counts = sink.finish(&output)?;
             println!("exported {counts:?} elements");
             println!(
@@ -459,6 +465,7 @@ fn main() -> Result<()> {
             };
             let sink = pbfwrite::PbfSink::new(&tmp_dir(tmp, &output), header)?;
             let st = extract::extract(&mut store, &bbox, &sink)?;
+            store.finish_read()?;
             let t_select = t0.elapsed().as_secs_f64();
             let counts = sink.finish(&output)?;
             println!("{st:#?}");
@@ -520,6 +527,7 @@ fn main() -> Result<()> {
             let t0 = Instant::now();
             let store = store::Store::open(&file, false)?;
             let rep = verify::verify(&store)?;
+            store.finish_read()?;
             println!(
                 "elements: {:?}; {} way vertices ({} without a node), {} member vertices, {} members without geometry, {} ring relations",
                 rep.counts, rep.way_vertices, rep.way_vertices_missing, rep.member_vertices,
@@ -564,6 +572,7 @@ fn main() -> Result<()> {
         Cmd::Digest { file } => {
             let store = store::Store::open(&file, false)?;
             let (d, _) = scan::digest_mosaic(&store, false)?;
+            store.finish_read()?;
             println!(
                 "generation {} counts {:?} sum {:032x}{:032x}{:032x} xor {:032x}{:032x}{:032x}",
                 store.sb.generation,
@@ -594,6 +603,7 @@ fn main() -> Result<()> {
         Cmd::Check { file, pbf, show } => {
             let store = store::Store::open(&file, false)?;
             let (dm, _) = scan::digest_mosaic(&store, false)?;
+            store.finish_read()?;
             let (dp, _) = scan::digest_pbf(&pbf, false)?;
             println!(
                 "mosaic: {:?} elements, {} ways with geometry",
@@ -719,5 +729,12 @@ fn stats(store: &store::Store) -> Result<()> {
         store.alloc.free_extents(),
         store.refs.len()
     );
-    Ok(())
+    // This process is a reader too: leave it out.
+    let me = std::process::id() as u64;
+    let others: Vec<(u64, u64)> = store.readers()?.into_iter().filter(|r| r.1 != me).collect();
+    match others.iter().map(|r| r.0).min() {
+        Some(g) => println!("readers: {} (oldest generation {g})", others.len()),
+        None => println!("readers: none"),
+    }
+    store.finish_read()
 }
