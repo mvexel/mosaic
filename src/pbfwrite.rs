@@ -139,17 +139,16 @@ pub struct PbfHeader {
 impl PbfHeader {
     /// The header of a PBF written from a whole Mosaic file.
     ///
-    /// A build commits once, so a file of a later generation has had
-    /// changes applied. Apply moves the replication timestamp and keeps
-    /// the sequence number of the source, which then names an older state
-    /// than the data. The header leaves such a number out. The timestamp
-    /// and the base URL stay: a replication client finds the sequence
-    /// number from them.
+    /// The replication fields are those of the file. A diff applied
+    /// without its replication state leaves the sequence number unknown
+    /// (0), and the header then leaves it out; the timestamp and the base
+    /// URL stay, and a replication client finds the sequence number from
+    /// them.
     pub fn of(sb: &Super) -> PbfHeader {
         PbfHeader {
             meta: sb.has_metadata(),
             bbox: (!sb.bbox.is_empty()).then_some(sb.bbox),
-            repl_seq: if sb.generation <= 1 { sb.repl_seq } else { 0 },
+            repl_seq: sb.repl_seq,
             repl_ts: sb.repl_ts,
             repl_url: sb.repl_url.clone(),
         }

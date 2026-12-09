@@ -21,6 +21,10 @@ flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
 quick-xml = "0.37"
 xxhash-rust = { version = "0.8", features = ["xxh3"] }
 libc = "0.2"
+# Replication diffs over HTTPS for `update`: rustls with ring, which builds
+# for every release target without a C++ toolchain or cmake.
+ureq = { version = "3.1", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 
 # The fuzz targets (fuzz/) build these sources with `--cfg fuzzing`.
 [lints.rust]

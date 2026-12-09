@@ -29,6 +29,7 @@ mod pbf;
 mod pbfwrite;
 mod polygon;
 mod regional;
+mod replication;
 mod rings;
 mod scan;
 mod sim;
@@ -100,10 +101,39 @@ enum Cmd {
         #[arg(long, hide = true)]
         no_sync: bool,
     },
+    /// Fetch the diffs a file lacks from its replication source and apply
+    /// them.
+    ///
+    /// The source is the replication base URL of the file, which a build
+    /// takes from the PBF header (planet files and Geofabrik extracts carry
+    /// one), or --url. Each diff is one commit that records its sequence
+    /// number, so an interrupted update continues where it stopped. Stops
+    /// when the file is up to date.
+    Update {
+        file: PathBuf,
+        /// Replication base URL, e.g.
+        /// https://planet.openstreetmap.org/replication/minute or
+        /// https://download.geofabrik.de/europe/monaco-updates. Stored in
+        /// the file for later updates. A local directory laid out the
+        /// same way works too.
+        #[arg(long)]
+        url: Option<String>,
+        /// Apply at most this many diffs.
+        #[arg(long)]
+        max_diffs: Option<u64>,
+        /// Do not wait for the data to reach the disk (for benchmarks).
+        #[arg(long, hide = true)]
+        no_sync: bool,
+    },
     /// Apply osmChange files in place, one commit per file.
     Apply {
         file: PathBuf,
         diffs: Vec<PathBuf>,
+        /// The replication state file (state.txt) of the diff, when one
+        /// diff is given: its sequence number and timestamp are recorded
+        /// in the file. Without it the sequence number becomes unknown.
+        #[arg(long)]
+        state: Option<PathBuf>,
         /// Append one line of statistics per diff to this file.
         #[arg(long)]
         stats: Option<PathBuf>,
@@ -300,6 +330,7 @@ fn run_apply(
     diffs: &[PathBuf],
     stats: Option<&std::path::Path>,
     regional: Option<(regional::Region, PathBuf, bool)>,
+    state: Option<replication::State>,
 ) -> Result<()> {
     use std::io::Write;
     let mut stats_out = match stats {
@@ -364,6 +395,7 @@ fn run_apply(
         };
         let writes0 = store.write_calls();
         let mut ap = apply::Applier::new(store)?;
+        ap.state = state;
         ap.apply(&changes)?;
         let st = ap.stats.clone();
         drop(ap);
@@ -617,15 +649,47 @@ fn main() -> Result<()> {
                 strategy.name()
             );
         }
-        Cmd::Apply {
+        Cmd::Update {
             file,
-            diffs,
-            stats,
+            url,
+            max_diffs,
             no_sync,
         } => {
             let mut store = store::Store::open(&file, true)?;
             store.sync = !no_sync;
-            run_apply(&mut store, &diffs, stats.as_deref(), None)?;
+            replication::update(&mut store, &replication::UpdateOpts { url, max_diffs })?;
+        }
+        Cmd::Apply {
+            file,
+            diffs,
+            state,
+            stats,
+            no_sync,
+        } => {
+            let state = match state {
+                None => None,
+                Some(_) if diffs.len() != 1 => bail!("--state goes with one diff"),
+                Some(p) => {
+                    let text = std::fs::read_to_string(&p)
+                        .with_context(|| format!("read {}", p.display()))?;
+                    Some(
+                        replication::State::parse(&text)
+                            .with_context(|| format!("{}", p.display()))?,
+                    )
+                }
+            };
+            let mut store = store::Store::open(&file, true)?;
+            store.sync = !no_sync;
+            if let Some(st) = state {
+                if store.sb.repl_seq != 0 && st.seq <= store.sb.repl_seq {
+                    bail!(
+                        "the file is at sequence {} already; this diff is {}",
+                        store.sb.repl_seq,
+                        st.seq
+                    );
+                }
+            }
+            run_apply(&mut store, &diffs, stats.as_deref(), None, state)?;
         }
         Cmd::RegionalApply {
             file,
@@ -650,6 +714,7 @@ fn main() -> Result<()> {
                 &diffs,
                 stats.as_deref(),
                 Some((region, out_dir, filter_only)),
+                None,
             )?;
         }
         Cmd::Verify { file, memory } => {

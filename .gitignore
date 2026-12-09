@@ -1,2 +1,4 @@
 target/
 __pycache__/
+*.mosaic.lock
+.DS_Store

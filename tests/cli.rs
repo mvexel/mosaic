@@ -66,3 +66,140 @@ fn extract_refuses_its_own_input() {
     assert!(text(&o).contains("is the file being read"), "{}", text(&o));
     assert_eq!(std::fs::read(&f).unwrap(), before);
 }
+
+fn ok(o: Output) -> String {
+    let t = text(&o);
+    assert!(o.status.success(), "{t}");
+    t
+}
+
+/// The elements of the fixture with its diff applied, read from a copy:
+/// a reader leaves a lock file next to the file it reads.
+fn applied_elements(d: &Path) -> String {
+    let f = d.join("fixture-applied.mosaic");
+    std::fs::copy(data("fixture-applied.mosaic"), &f).unwrap();
+    elements(&f)
+}
+
+/// `mosaic digest` without the generation: the elements of a file.
+fn elements(f: &Path) -> String {
+    let t = ok(mosaic(&["digest", f.to_str().unwrap()]));
+    t.split_once(" counts ").unwrap().1.trim().to_string()
+}
+
+fn state(seq: u64, ts: &str) -> String {
+    format!(
+        "#written by a test\nsequenceNumber={seq}\ntimestamp={}\n",
+        ts.replace(':', "\\:")
+    )
+}
+
+/// A replication source in a directory: state 100, then state 101 whose
+/// diff is the fixture's. And a copy of the fixture at state 100, from
+/// which `update` finds its way to 101 by the timestamp alone.
+fn update_setup(d: &Path) -> (PathBuf, String) {
+    let src = d.join("src");
+    std::fs::create_dir_all(src.join("000/000")).unwrap();
+    std::fs::write(
+        src.join("000/000/100.state.txt"),
+        state(100, "2026-11-30T00:00:00Z"),
+    )
+    .unwrap();
+    std::fs::write(
+        src.join("000/000/101.state.txt"),
+        state(101, "2026-11-30T01:00:00Z"),
+    )
+    .unwrap();
+    std::fs::copy(data("fixture.osc.gz"), src.join("000/000/101.osc.gz")).unwrap();
+    std::fs::write(src.join("state.txt"), state(101, "2026-11-30T01:00:00Z")).unwrap();
+
+    let f = d.join("base.mosaic");
+    std::fs::copy(data("fixture.mosaic"), &f).unwrap();
+    let empty = d.join("empty.osc");
+    std::fs::write(&empty, "<osmChange version=\"0.6\"></osmChange>\n").unwrap();
+    let st = d.join("100.state.txt");
+    std::fs::write(&st, state(100, "2026-11-30T00:00:00Z")).unwrap();
+    ok(mosaic(&[
+        "apply",
+        f.to_str().unwrap(),
+        empty.to_str().unwrap(),
+        "--state",
+        st.to_str().unwrap(),
+    ]));
+    (f, format!("file://{}", src.display()))
+}
+
+/// Update applies the diffs after the file's state, records where it got
+/// to, and then has nothing more to do. The elements are those of the
+/// fixture with its diff applied.
+#[test]
+fn update_from_a_local_source() {
+    let d = Dir::new("update");
+    let (f, url) = update_setup(&d.0);
+    let fs = f.to_str().unwrap();
+    let t = ok(mosaic(&["update", fs, "--url", &url]));
+    assert!(t.contains("updated 1 diffs to sequence 101"), "{t}");
+    assert_eq!(elements(&f), applied_elements(&d.0));
+    ok(mosaic(&["verify", fs]));
+    // The URL is stored with the sequence number.
+    let t = ok(mosaic(&["update", fs]));
+    assert!(t.contains("up to date: sequence 101"), "{t}");
+    // An export carries the sequence number again.
+    let out = d.0.join("out.osm.pbf");
+    ok(mosaic(&[
+        "export",
+        fs,
+        out.to_str().unwrap(),
+        "--compression",
+        "none",
+    ]));
+    let pbf = std::fs::read(&out).unwrap();
+    assert!(pbf.windows(url.len()).any(|w| w == url.as_bytes()));
+    // A diff of a sequence number the file has is refused.
+    let st = d.0.join("101.state.txt");
+    std::fs::write(&st, state(101, "2026-11-30T01:00:00Z")).unwrap();
+    let o = mosaic(&[
+        "apply",
+        fs,
+        data("fixture.osc.gz").to_str().unwrap(),
+        "--state",
+        st.to_str().unwrap(),
+    ]);
+    assert!(!o.status.success());
+    assert!(text(&o).contains("at sequence 101 already"), "{}", text(&o));
+}
+
+/// An update killed inside any of its writes and run again ends with the
+/// file an uninterrupted update makes.
+#[test]
+fn update_killed_at_every_write() {
+    let d = Dir::new("update-crash");
+    let (base, url) = update_setup(&d.0);
+    let want = applied_elements(&d.0);
+    let f = d.0.join("f.mosaic");
+    let fs = f.to_str().unwrap();
+    let mut crashed = 0;
+    for k in 1.. {
+        assert!(k < 10_000, "update never finished");
+        std::fs::copy(&base, &f).unwrap();
+        let o = Command::new(env!("CARGO_BIN_EXE_mosaic"))
+            .args(["update", fs, "--url", &url])
+            .env("MOSAIC_CRASH_AT_WRITE", k.to_string())
+            .output()
+            .unwrap();
+        if o.status.success() {
+            break;
+        }
+        crashed += 1;
+        // Killed before its commit, or after it.
+        let t = ok(mosaic(&["update", fs, "--url", &url]));
+        assert!(
+            t.contains("updated 1 diffs to sequence 101") || t.contains("up to date: sequence 101"),
+            "write {k}: {t}"
+        );
+        assert_eq!(elements(&f), want, "write {k}");
+        let t = ok(mosaic(&["update", fs]));
+        assert!(t.contains("up to date: sequence 101"), "write {k}: {t}");
+    }
+    assert!(crashed > 5, "only {crashed} writes");
+}
