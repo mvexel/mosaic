@@ -26,7 +26,7 @@ jobs:
             os: ubuntu-22.04
             cross: true
           - target: aarch64-apple-darwin
-            os: macos-14
+            os: macos-latest
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
