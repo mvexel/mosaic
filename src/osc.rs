@@ -170,7 +170,9 @@ fn element(kind: u8, delete: bool, e: &BytesStart) -> Result<Change> {
     if kind == 0 {
         match (lon, lat) {
             (Some(x), Some(y)) => {
-                if !(-1_800_000_000..=1_800_000_000).contains(&x) || !(-900_000_000..=900_000_000).contains(&y) {
+                if !(-1_800_000_000..=1_800_000_000).contains(&x)
+                    || !(-900_000_000..=900_000_000).contains(&y)
+                {
                     bail!("node {}: coordinate out of range", c.id);
                 }
                 c.lon = x;
@@ -274,7 +276,10 @@ impl Limits {
     /// The limits for a file of `len` bytes, compressed or not.
     pub fn for_file(len: u64, gz: bool) -> Limits {
         let (xml, ratio) = if gz {
-            (len.saturating_mul(GZ_RATIO).saturating_add(GZ_SLACK), PARSED_RATIO_GZ)
+            (
+                len.saturating_mul(GZ_RATIO).saturating_add(GZ_SLACK),
+                PARSED_RATIO_GZ,
+            )
         } else {
             (u64::MAX, PARSED_RATIO)
         };
@@ -297,7 +302,11 @@ impl Limits {
 impl Change {
     /// Bytes of memory the change takes, with what it holds.
     pub fn heap(&self) -> u64 {
-        let strings = self.tags.iter().map(|(k, v)| k.capacity() + v.capacity()).sum::<usize>()
+        let strings = self
+            .tags
+            .iter()
+            .map(|(k, v)| k.capacity() + v.capacity())
+            .sum::<usize>()
             + self.members.iter().map(|m| m.2.capacity()).sum::<usize>()
             + self.user.capacity();
         (std::mem::size_of::<Change>()
@@ -312,11 +321,20 @@ impl Change {
 /// Changes are returned in file order.
 pub fn read(path: &Path) -> Result<Vec<Change>> {
     let f = File::open(path).with_context(|| format!("open {}", path.display()))?;
-    let len = f.metadata().with_context(|| format!("stat {}", path.display()))?.len();
+    let len = f
+        .metadata()
+        .with_context(|| format!("stat {}", path.display()))?
+        .len();
     let r = if path.extension().is_some_and(|e| e == "gz") {
-        read_from(BufReader::with_capacity(1 << 16, MultiGzDecoder::new(f)), Limits::for_file(len, true))
+        read_from(
+            BufReader::with_capacity(1 << 16, MultiGzDecoder::new(f)),
+            Limits::for_file(len, true),
+        )
     } else {
-        read_from(BufReader::with_capacity(1 << 16, f), Limits::for_file(len, false))
+        read_from(
+            BufReader::with_capacity(1 << 16, f),
+            Limits::for_file(len, false),
+        )
     };
     r.with_context(|| format!("parse {}", path.display()))
 }
@@ -344,7 +362,11 @@ pub fn read_from(inner: impl BufRead, lim: Limits) -> Result<Vec<Change>> {
     let mut held = 0u64;
     let mut push = |out: &mut Vec<Change>, c: Change| -> Result<()> {
         // The vector's next size is counted before it grows.
-        let cap = if out.len() < out.capacity() { out.capacity() } else { (out.capacity() * 2).max(4) };
+        let cap = if out.len() < out.capacity() {
+            out.capacity()
+        } else {
+            (out.capacity() * 2).max(4)
+        };
         held += c.heap() - std::mem::size_of::<Change>() as u64;
         if (cap * std::mem::size_of::<Change>()) as u64 + held > lim.parsed {
             bail!("the changes take far more memory than a change file of this size does");
@@ -394,7 +416,11 @@ pub fn read_from(inner: impl BufRead, lim: Limits) -> Result<Vec<Change>> {
             b"tag" => {
                 if let Some(c) = cur.as_mut() {
                     if c.tags.len() >= MAX_TAGS {
-                        bail!("{} {}: more than {MAX_TAGS} tags", KINDS[c.kind as usize], c.id);
+                        bail!(
+                            "{} {}: more than {MAX_TAGS} tags",
+                            KINDS[c.kind as usize],
+                            c.id
+                        );
                     }
                     let (mut k, mut v) = (String::new(), String::new());
                     attrs(e, |key, val| {
@@ -411,7 +437,11 @@ pub fn read_from(inner: impl BufRead, lim: Limits) -> Result<Vec<Change>> {
             b"nd" => {
                 if let Some(c) = cur.as_mut() {
                     if c.refs.len() >= MAX_NODES {
-                        bail!("{} {}: more than {MAX_NODES} nodes", KINDS[c.kind as usize], c.id);
+                        bail!(
+                            "{} {}: more than {MAX_NODES} nodes",
+                            KINDS[c.kind as usize],
+                            c.id
+                        );
                     }
                     attrs(e, |key, val| {
                         if key == b"ref" {
@@ -426,7 +456,11 @@ pub fn read_from(inner: impl BufRead, lim: Limits) -> Result<Vec<Change>> {
             b"member" => {
                 if let Some(c) = cur.as_mut() {
                     if c.members.len() >= MAX_MEMBERS {
-                        bail!("{} {}: more than {MAX_MEMBERS} members", KINDS[c.kind as usize], c.id);
+                        bail!(
+                            "{} {}: more than {MAX_MEMBERS} members",
+                            KINDS[c.kind as usize],
+                            c.id
+                        );
                     }
                     let (mut ty, mut id, mut role) = (0u8, 0i64, String::new());
                     attrs(e, |key, val| {
@@ -676,16 +710,40 @@ mod hostile {
         let ok = r#"<osmChange><create><node id="1" lon="180" lat="-90"/></create></osmChange>"#;
         assert_eq!(parse(ok).unwrap()[0].lon, 1_800_000_000);
         for (xml, want) in [
-            (r#"<create><node id="1" lon="180.0000001" lat="0"/></create>"#, "out of range"),
-            (r#"<create><node id="1" lon="0" lat="90.5"/></create>"#, "out of range"),
-            (r#"<create><node id="-1" lon="0" lat="0"/></create>"#, "negative IDs"),
+            (
+                r#"<create><node id="1" lon="180.0000001" lat="0"/></create>"#,
+                "out of range",
+            ),
+            (
+                r#"<create><node id="1" lon="0" lat="90.5"/></create>"#,
+                "out of range",
+            ),
+            (
+                r#"<create><node id="-1" lon="0" lat="0"/></create>"#,
+                "negative IDs",
+            ),
             (r#"<delete><way id="-3"/></delete>"#, "negative IDs"),
-            (r#"<create><way id="3"><nd ref="-1"/></way></create>"#, "negative IDs"),
-            (r#"<create><relation id="3"><member type="way" ref="-2" role=""/></relation></create>"#, "negative IDs"),
-            (r#"<create><node id="4611686018427387904" lon="0" lat="0"/></create>"#, "2^62"),
-            (r#"<create><relation id="3"><member type="area" ref="1" role=""/></relation></create>"#, "member type"),
+            (
+                r#"<create><way id="3"><nd ref="-1"/></way></create>"#,
+                "negative IDs",
+            ),
+            (
+                r#"<create><relation id="3"><member type="way" ref="-2" role=""/></relation></create>"#,
+                "negative IDs",
+            ),
+            (
+                r#"<create><node id="4611686018427387904" lon="0" lat="0"/></create>"#,
+                "2^62",
+            ),
+            (
+                r#"<create><relation id="3"><member type="area" ref="1" role=""/></relation></create>"#,
+                "member type",
+            ),
         ] {
-            let e = format!("{:#}", parse(&format!("<osmChange>{xml}</osmChange>")).unwrap_err());
+            let e = format!(
+                "{:#}",
+                parse(&format!("<osmChange>{xml}</osmChange>")).unwrap_err()
+            );
             assert!(e.contains(want), "{xml}: {e}");
         }
     }
@@ -704,14 +762,32 @@ mod hostile {
         let packed = gz(xml.as_bytes());
         let ratio = xml.len() / packed.len();
         assert!(ratio > 5, "ratio {ratio}");
-        let open = |xml| read_from(BufReader::new(MultiGzDecoder::new(&packed[..])), Limits { xml, ..Limits::NONE });
+        let open = |xml| {
+            read_from(
+                BufReader::new(MultiGzDecoder::new(&packed[..])),
+                Limits {
+                    xml,
+                    ..Limits::NONE
+                },
+            )
+        };
         assert_eq!(open(xml.len() as u64).unwrap().len(), 200_000);
         let e = format!("{:#}", open(packed.len() as u64 * 3).unwrap_err());
         assert!(e.contains("inflates to far more"), "{e}");
 
         let note = "x".repeat(100_000);
-        let long = format!(r#"<osmChange><create><node id="1" lon="0" lat="0" note="{note}"/></create></osmChange>"#);
-        let event = |event| read_from(Cursor::new(long.as_bytes()), Limits { event, ..Limits::NONE });
+        let long = format!(
+            r#"<osmChange><create><node id="1" lon="0" lat="0" note="{note}"/></create></osmChange>"#
+        );
+        let event = |event| {
+            read_from(
+                Cursor::new(long.as_bytes()),
+                Limits {
+                    event,
+                    ..Limits::NONE
+                },
+            )
+        };
         assert!(event(200_000).is_ok());
         let e = format!("{:#}", event(50_000).unwrap_err());
         assert!(e.contains("longer than 50000"), "{e}");
@@ -722,8 +798,16 @@ mod hostile {
     /// 141.0065408°.
     #[test]
     fn coordinates_do_not_wrap() {
-        for (lon, lat) in [("1000", "500"), ("429.4967296", "0"), ("-700", "0"), ("0", "-429.4967296"), ("180.00000005", "0")] {
-            let xml = format!(r#"<osmChange><create><node id="1" lon="{lon}" lat="{lat}"/></create></osmChange>"#);
+        for (lon, lat) in [
+            ("1000", "500"),
+            ("429.4967296", "0"),
+            ("-700", "0"),
+            ("0", "-429.4967296"),
+            ("180.00000005", "0"),
+        ] {
+            let xml = format!(
+                r#"<osmChange><create><node id="1" lon="{lon}" lat="{lat}"/></create></osmChange>"#
+            );
             let e = format!("{:#}", parse(&xml).unwrap_err());
             assert!(e.contains("out of range"), "{lon} {lat}: {e}");
         }
@@ -739,12 +823,28 @@ mod hostile {
     /// by the size of the file.
     #[test]
     fn parsed_bombs_are_errors() {
-        let one = |body: &str| format!(r#"<osmChange><modify><way id="1" version="2">{body}</way></modify></osmChange>"#);
+        let one = |body: &str| {
+            format!(
+                r#"<osmChange><modify><way id="1" version="2">{body}</way></modify></osmChange>"#
+            )
+        };
         let cases = [
             (one(&"<tag/>".repeat(MAX_TAGS + 1)), "tags"),
             (one(&r#"<nd ref="1"/>"#.repeat(MAX_NODES + 1)), "nodes"),
-            (one(&format!(r#"<tag k="{}" v=""/>"#, "é".repeat(MAX_STRING + 1))), "tag key"),
-            (one(&format!(r#"<tag k="" v="{}"/>"#, "x".repeat(MAX_STRING + 1))), "tag value"),
+            (
+                one(&format!(
+                    r#"<tag k="{}" v=""/>"#,
+                    "é".repeat(MAX_STRING + 1)
+                )),
+                "tag key",
+            ),
+            (
+                one(&format!(
+                    r#"<tag k="" v="{}"/>"#,
+                    "x".repeat(MAX_STRING + 1)
+                )),
+                "tag value",
+            ),
             (
                 format!(
                     r#"<osmChange><modify><relation id="1">{}</relation></modify></osmChange>"#,
@@ -776,9 +876,20 @@ mod hostile {
             xml.push_str(r#"<node id="1"/>"#);
         }
         xml.push_str("</delete></osmChange>");
-        let lim = |parsed| Limits { parsed, ..Limits::NONE };
-        assert_eq!(read_from(Cursor::new(xml.as_bytes()), lim(64 << 20)).unwrap().len(), 100_000);
-        let e = format!("{:#}", read_from(Cursor::new(xml.as_bytes()), lim(4 << 20)).unwrap_err());
+        let lim = |parsed| Limits {
+            parsed,
+            ..Limits::NONE
+        };
+        assert_eq!(
+            read_from(Cursor::new(xml.as_bytes()), lim(64 << 20))
+                .unwrap()
+                .len(),
+            100_000
+        );
+        let e = format!(
+            "{:#}",
+            read_from(Cursor::new(xml.as_bytes()), lim(4 << 20)).unwrap_err()
+        );
         assert!(e.contains("far more memory"), "{e}");
 
         // The file of the review, and the same bomb spread over many
@@ -787,7 +898,8 @@ mod hostile {
         let dir = std::env::temp_dir().join(format!("mosaic-osc-parsed-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let p = dir.join("bomb.osc.gz");
-        let mut body = String::from(r#"<osmChange><modify><node id="1" version="2" lon="0" lat="0">"#);
+        let mut body =
+            String::from(r#"<osmChange><modify><node id="1" version="2" lon="0" lat="0">"#);
         body.push_str(&"<tag/>".repeat(11_000_000));
         body.push_str("</node></modify></osmChange>");
         std::fs::write(&p, gz(body.as_bytes())).unwrap();

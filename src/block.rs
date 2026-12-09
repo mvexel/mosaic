@@ -107,7 +107,9 @@ fn bad_id(v: i64) -> bool {
 /// overflow.
 fn unpaired(lons: &[i32], lats: &[i32]) -> bool {
     use crate::tile::NO_COORD;
-    lons.iter().zip(lats).any(|(&x, &y)| (x == NO_COORD) != (y == NO_COORD))
+    lons.iter()
+        .zip(lats)
+        .any(|(&x, &y)| (x == NO_COORD) != (y == NO_COORD))
 }
 
 fn sum32(b: &[u8]) -> u32 {
@@ -797,7 +799,11 @@ impl Decoder {
         #[cfg(not(any(test, fuzzing)))]
         let skip = false;
         if !skip && sum32(src) != f.sum {
-            bail!("block frame {} ({}): checksum mismatch", id, FRAME_NAMES[id]);
+            bail!(
+                "block frame {} ({}): checksum mismatch",
+                id,
+                FRAME_NAMES[id]
+            );
         }
         if f.comp_len == 0 {
             buf.extend_from_slice(src);
@@ -986,7 +992,10 @@ impl Decoder {
             // its stored bytes, the frame is inflated to prove it, so that
             // a damaged header does not make the zeros cost gigabytes.
             let f = frames[F_W_REFS];
-            if mask & M_REFS == 0 && f.comp_len != 0 && nrefs > f.comp_len.saturating_mul(64) + (1 << 16) {
+            if mask & M_REFS == 0
+                && f.comp_len != 0
+                && nrefs > f.comp_len.saturating_mul(64) + (1 << 16)
+            {
                 self.inflate(data, f, F_W_REFS)?;
             }
             if mask & M_REFS != 0 {
@@ -1353,7 +1362,11 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("mosaic-fuzz-block-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let p = dir.join("f.mosaic");
-        std::fs::copy(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/fixture.mosaic"), &p).unwrap();
+        std::fs::copy(
+            concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/fixture.mosaic"),
+            &p,
+        )
+        .unwrap();
         let store = crate::store::Store::open(&p, false).unwrap();
         let mut dec = Decoder::new().unwrap();
         let mut enc = Encoder::new(3).unwrap();
@@ -1361,10 +1374,18 @@ mod tests {
         let mut good = Vec::new();
         for (addr, ext) in store.dir.iter().unwrap() {
             let mut b = Batch::new();
-            dec.decode(&store.block(addr, ext).unwrap(), M_ALL, &mut b).unwrap();
+            dec.decode(&store.block(addr, ext).unwrap(), M_ALL, &mut b)
+                .unwrap();
             let rows = |n: usize| (0..n as u32).collect::<Vec<u32>>();
             let mut out = Vec::new();
-            enc.encode(&b, &rows(b.n_id.len()), &rows(b.w_id.len()), &rows(b.r_id.len()), &mut out).unwrap();
+            enc.encode(
+                &b,
+                &rows(b.n_id.len()),
+                &rows(b.w_id.len()),
+                &rows(b.r_id.len()),
+                &mut out,
+            )
+            .unwrap();
             good.push(out);
         }
         drop(store);
@@ -1381,7 +1402,11 @@ mod tests {
         for round in 0..6000 {
             let g = &good[rng.below(good.len())];
             // Mostly frame contents; sometimes the header too.
-            let from = if round % 4 == 0 { 0 } else { header_len(g).unwrap_or(0) };
+            let from = if round % 4 == 0 {
+                0
+            } else {
+                header_len(g).unwrap_or(0)
+            };
             let bad = mutate(&mut rng, g, from);
             let mask = [M_ALL, M_NT | M_NU, M_W | M_REFS | M_GEOM, M_R | M_GEOM, M_W][round % 5];
             no_panic(&format!("block round {round}"), || {
@@ -1395,7 +1420,10 @@ mod tests {
                 let _ = block_address(&bad);
             });
         }
-        assert!(seen[0] > 500 && seen[1] > 10 && seen[2] > 500, "decoded, header errors, frame errors: {seen:?}");
+        assert!(
+            seen[0] > 500 && seen[1] > 10 && seen[2] > 500,
+            "decoded, header errors, frame errors: {seen:?}"
+        );
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -1572,10 +1600,12 @@ mod tests {
         let b = sample();
         let mut enc = Encoder::new(3).unwrap();
         let mut with = Vec::new();
-        enc.encode(&b, &[0, 1, 2], &[0, 1], &[0], &mut with).unwrap();
+        enc.encode(&b, &[0, 1, 2], &[0, 1], &[0], &mut with)
+            .unwrap();
         enc.meta = false;
         let mut without = Vec::new();
-        enc.encode(&b, &[0, 1, 2], &[0, 1], &[0], &mut without).unwrap();
+        enc.encode(&b, &[0, 1, 2], &[0, 1], &[0], &mut without)
+            .unwrap();
         assert!(without.len() < with.len());
         let mut dec = Decoder::new().unwrap();
         let (frames, _) = dec.header(&without).unwrap();
@@ -1585,7 +1615,12 @@ mod tests {
         let mut d = Batch::new();
         dec.decode(&without, M_ALL, &mut d).unwrap();
         assert_eq!(d.n_id, vec![11, 10, 15]);
-        assert!(d.n_meta.iter().chain(&d.w_meta).chain(&d.r_meta).all(|m| m.version == 0 && m.user == 0));
+        assert!(d
+            .n_meta
+            .iter()
+            .chain(&d.w_meta)
+            .chain(&d.r_meta)
+            .all(|m| m.version == 0 && m.user == 0));
         assert!(d.strings.len() < b.strings.len(), "user name stored");
     }
 
@@ -1654,20 +1689,40 @@ mod tests {
         let mut dec = Decoder::new().unwrap();
         dec.skip_sums = true;
         let ok = |x: i32, y: i32| {
-            (x == NO_COORD && y == NO_COORD) || (x.unsigned_abs() <= 1_800_000_000 && y.unsigned_abs() <= 900_000_000)
+            (x == NO_COORD && y == NO_COORD)
+                || (x.unsigned_abs() <= 1_800_000_000 && y.unsigned_abs() <= 900_000_000)
         };
         for f in std::fs::read_dir(dir).unwrap() {
             let p = f.unwrap().path();
             let data = std::fs::read(&p).unwrap();
-            for mask in [M_ALL, M_NT | M_NU | M_TAGS, M_W | M_GEOM, M_W, M_W | M_REFS, M_R | M_GEOM | M_TAGS] {
+            for mask in [
+                M_ALL,
+                M_NT | M_NU | M_TAGS,
+                M_W | M_GEOM,
+                M_W,
+                M_W | M_REFS,
+                M_R | M_GEOM | M_TAGS,
+            ] {
                 let mut b = Batch::new();
                 if dec.decode(&data, mask, &mut b).is_err() {
                     continue;
                 }
                 let all = |l: &[i32], a: &[i32]| l.iter().zip(a).all(|(&x, &y)| ok(x, y));
-                assert!(all(&b.n_lon, &b.n_lat) && all(&b.wr_lon, &b.wr_lat) && all(&b.g_lon, &b.g_lat), "{p:?}");
-                let mut ids = b.n_id.iter().chain(&b.w_id).chain(&b.r_id).chain(&b.wr_id).chain(&b.m_ref);
-                assert!(ids.all(|&i| (0..=crate::store::MAX_ID).contains(&i)), "{p:?}");
+                assert!(
+                    all(&b.n_lon, &b.n_lat) && all(&b.wr_lon, &b.wr_lat) && all(&b.g_lon, &b.g_lat),
+                    "{p:?}"
+                );
+                let mut ids = b
+                    .n_id
+                    .iter()
+                    .chain(&b.w_id)
+                    .chain(&b.r_id)
+                    .chain(&b.wr_id)
+                    .chain(&b.m_ref);
+                assert!(
+                    ids.all(|&i| (0..=crate::store::MAX_ID).contains(&i)),
+                    "{p:?}"
+                );
                 for r in 0..b.w_id.len() as u32 {
                     b.way_home(r);
                 }
@@ -1679,7 +1734,13 @@ mod tests {
                 let mut out = Vec::new();
                 Encoder::new(1)
                     .unwrap()
-                    .encode(&b, &rows(b.n_id.len()), &rows(b.w_id.len()), &rows(b.r_id.len()), &mut out)
+                    .encode(
+                        &b,
+                        &rows(b.n_id.len()),
+                        &rows(b.w_id.len()),
+                        &rows(b.r_id.len()),
+                        &mut out,
+                    )
                     .unwrap();
                 dec.decode(&out, M_ALL, &mut Batch::new()).unwrap();
             }
@@ -1731,7 +1792,10 @@ mod tests {
         let mut dec = Decoder::new().unwrap();
         let mut d = Batch::new();
         let t0 = std::time::Instant::now();
-        let err = dec.decode(&b, M_R | M_GEOM, &mut d).unwrap_err().to_string();
+        let err = dec
+            .decode(&b, M_R | M_GEOM, &mut d)
+            .unwrap_err()
+            .to_string();
         assert!(err.contains("ring length"), "{err}");
         assert!(d.ring.len() < 10 * n as usize && t0.elapsed().as_secs() < 2);
     }
@@ -1752,7 +1816,11 @@ mod tests {
         ] {
             let b = raw_block(&[stored(F_NU, &[1, z(7), z(lon), z(lat)])]);
             let mut d = Batch::new();
-            assert_eq!(dec.decode(&b, M_ALL, &mut d).is_ok(), ok, "node at {lon} {lat}");
+            assert_eq!(
+                dec.decode(&b, M_ALL, &mut d).is_ok(),
+                ok,
+                "node at {lon} {lat}"
+            );
             let w = raw_block(&[
                 stored(F_W, &[1, z(9), 2 << 1]),
                 stored(F_W_REFS, &[z(7), z(1)]),
@@ -1760,7 +1828,11 @@ mod tests {
                 stored(F_W_TAGS, &[0]),
             ]);
             let mut d = Batch::new();
-            assert_eq!(dec.decode(&w, M_ALL, &mut d).is_ok(), ok, "way at {lon} {lat}");
+            assert_eq!(
+                dec.decode(&w, M_ALL, &mut d).is_ok(),
+                ok,
+                "way at {lon} {lat}"
+            );
         }
     }
 
@@ -1772,7 +1844,12 @@ mod tests {
     fn inflated_lengths_are_not_trusted() {
         let mut dec = Decoder::new().unwrap();
         let packed = zstd::bulk::compress(&[7u8; 100], 3).unwrap();
-        let b = raw_block(&[(F_STR, packed.clone(), packed.len() * crate::envelope::ZSTD_MAX_RATIO + 1, true)]);
+        let b = raw_block(&[(
+            F_STR,
+            packed.clone(),
+            packed.len() * crate::envelope::ZSTD_MAX_RATIO + 1,
+            true,
+        )]);
         let mut boxes = Vec::new();
         let err = format!("{:#}", dec.rel_boxes(&b, &mut boxes).unwrap_err());
         assert!(err.contains("declares"), "{err}");
@@ -1781,9 +1858,13 @@ mod tests {
         let mut rng = crate::util::fuzz::Rng(0x5eed);
         let noise: Vec<u8> = (0..40_000).map(|_| rng.next() as u8).collect();
         let mut c = zstd::bulk::Compressor::new(1).unwrap();
-        c.set_parameter(zstd::stream::raw::CParameter::ContentSizeFlag(false)).unwrap();
+        c.set_parameter(zstd::stream::raw::CParameter::ContentSizeFlag(false))
+            .unwrap();
         let refs = c.compress(&noise).unwrap();
-        let b = raw_block(&[stored(F_W, &[1, 2, 1 << 31]), (F_W_REFS, refs, 1 << 30, true)]);
+        let b = raw_block(&[
+            stored(F_W, &[1, 2, 1 << 31]),
+            (F_W_REFS, refs, 1 << 30, true),
+        ]);
         let mut d = Batch::new();
         let t0 = std::time::Instant::now();
         let err = format!("{:#}", dec.decode(&b, M_W, &mut d).unwrap_err());

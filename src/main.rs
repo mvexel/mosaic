@@ -17,11 +17,11 @@ mod export_tests;
 mod extract;
 #[cfg(test)]
 mod extract_tests;
+#[cfg(test)]
+mod golden_tests;
 mod lock;
 #[cfg(test)]
 mod lock_tests;
-#[cfg(test)]
-mod golden_tests;
 mod nodeidx;
 mod osc;
 mod pbf;
@@ -499,8 +499,7 @@ fn main() -> Result<()> {
             let anon = util::AnonPeak::start();
             let store = store::Store::open(&file, false)?;
             let header = pbfwrite::PbfHeader::of(&store.sb);
-            let sink =
-                pbfwrite::PbfSink::new(&tmp_dir(tmp, &output), header)?.compression(zlib);
+            let sink = pbfwrite::PbfSink::new(&tmp_dir(tmp, &output), header)?.compression(zlib);
             extract::export(&store, &sink)?;
             store.finish_read()?;
             drop(store);

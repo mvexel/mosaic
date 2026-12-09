@@ -49,7 +49,10 @@ pub const INNER_TARGET: usize = 4096;
 fn targets() -> (usize, usize) {
     static T: std::sync::OnceLock<(usize, usize)> = std::sync::OnceLock::new();
     *T.get_or_init(|| {
-        match std::env::var("MOSAIC_TREE_LEAF").ok().and_then(|v| v.parse::<usize>().ok()) {
+        match std::env::var("MOSAIC_TREE_LEAF")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+        {
             Some(l) if (64..=MAX_NODE / 2).contains(&l) => (l, 2 * l),
             _ => (LEAF_TARGET, INNER_TARGET),
         }
@@ -72,7 +75,10 @@ struct NodeCache<V> {
 
 impl<V> NodeCache<V> {
     fn new() -> Self {
-        NodeCache { leaves: HashMap::new(), inner: HashMap::new() }
+        NodeCache {
+            leaves: HashMap::new(),
+            inner: HashMap::new(),
+        }
     }
 
     fn get(&self, off: &u64) -> Option<&Arc<Node<V>>> {
@@ -122,7 +128,10 @@ impl Value for Extent {
         if len > u32::MAX as u64 {
             rd.err = true;
         }
-        Extent { off, len: len as u32 }
+        Extent {
+            off,
+            len: len as u32,
+        }
     }
 }
 
@@ -162,7 +171,11 @@ impl Value for Tile {
             put_u(b, part as u64);
         }
         if self.is_spatial() {
-            let (px, py) = if prev.is_spatial() { (prev.x() as i64, prev.y() as i64) } else { (0, 0) };
+            let (px, py) = if prev.is_spatial() {
+                (prev.x() as i64, prev.y() as i64)
+            } else {
+                (0, 0)
+            };
             put_i(b, self.x() as i64 - px);
             put_i(b, self.y() as i64 - py);
         } else if z != Tile::ABSENT.z() {
@@ -178,7 +191,11 @@ impl Value for Tile {
             return Tile::ABSENT;
         }
         let t = if z <= ZMAX {
-            let (px, py) = if prev.is_spatial() { (prev.x() as i64, prev.y() as i64) } else { (0, 0) };
+            let (px, py) = if prev.is_spatial() {
+                (prev.x() as i64, prev.y() as i64)
+            } else {
+                (0, 0)
+            };
             let (x, y) = (px.wrapping_add(rd.get_i()), py.wrapping_add(rd.get_i()));
             if !(0..1 << z).contains(&x) || !(0..1 << z).contains(&y) {
                 rd.err = true;
@@ -297,7 +314,9 @@ impl<V: Value> Node<V> {
         if self.level == 0 {
             self.keys.len() as u64
         } else {
-            self.kids.iter().fold(0u64, |a, c| a.saturating_add(c.count))
+            self.kids
+                .iter()
+                .fold(0u64, |a, c| a.saturating_add(c.count))
         }
     }
 
@@ -471,7 +490,10 @@ impl<V: Value> Tree<V> {
         let mut t = Tree::empty(kind, src);
         if root.is_null() {
             if height != 0 {
-                bail!("{}: empty root with height {height}", envelope::kind_name(kind));
+                bail!(
+                    "{}: empty root with height {height}",
+                    envelope::kind_name(kind)
+                );
             }
             return Ok(t);
         }
@@ -508,15 +530,18 @@ impl<V: Value> Tree<V> {
     }
 
     fn load(&self, e: Extent) -> Result<Arc<Node<V>>> {
-        if let Some(n) = self.cache.lock().map_err(|_| anyhow::anyhow!("tree cache"))?.get(&e.off) {
+        if let Some(n) = self
+            .cache
+            .lock()
+            .map_err(|_| anyhow::anyhow!("tree cache"))?
+            .get(&e.off)
+        {
             return Ok(n.clone());
         }
         let b = self.src.bytes(e)?;
         let raw = envelope::unwrap_max(self.kind, &b, MAX_NODE)
             .with_context(|| format!("tree node of {} bytes at {}", e.len, e.off))?;
-        let node = Arc::new(
-            Node::decode(&raw).with_context(|| format!("tree node at {}", e.off))?,
-        );
+        let node = Arc::new(Node::decode(&raw).with_context(|| format!("tree node at {}", e.off))?);
         self.cache
             .lock()
             .map_err(|_| anyhow::anyhow!("tree cache"))?
@@ -644,7 +669,15 @@ impl<V: Value> Tree<V> {
             if n.keys[j] >= hi || out.len() >= limit {
                 break;
             }
-            self.committed_range(&n.kids[j], level - 1, n.child_range(j, r), lo, hi, limit, out)?;
+            self.committed_range(
+                &n.kids[j],
+                level - 1,
+                n.child_range(j, r),
+                lo,
+                hi,
+                limit,
+                out,
+            )?;
         }
         Ok(())
     }
@@ -657,10 +690,22 @@ impl<V: Value> Tree<V> {
         }
         let edits = self.overlay.range(lo..hi);
         // Each edit can hide at most one committed entry.
-        let hidden = if self.root.is_some() { edits.clone().count() } else { 0 };
+        let hidden = if self.root.is_some() {
+            edits.clone().count()
+        } else {
+            0
+        };
         let mut base = Vec::new();
         if let Some(r) = self.root {
-            self.committed_range(&r, self.height - 1, KeyRange::ALL, lo, hi, limit.saturating_add(hidden), &mut base)?;
+            self.committed_range(
+                &r,
+                self.height - 1,
+                KeyRange::ALL,
+                lo,
+                hi,
+                limit.saturating_add(hidden),
+                &mut base,
+            )?;
         }
         let mut out = Vec::with_capacity(base.len().min(limit));
         let mut a = base.into_iter().peekable();
@@ -793,7 +838,10 @@ impl<V: Value> Tree<V> {
     /// must be empty and have no edits.
     pub fn install(&mut self, root: Option<Child>, height: u8) -> Result<()> {
         if self.root.is_some() || self.is_dirty() {
-            bail!("{}: bulk load into a tree that is not empty", envelope::kind_name(self.kind));
+            bail!(
+                "{}: bulk load into a tree that is not empty",
+                envelope::kind_name(self.kind)
+            );
         }
         self.root = root;
         self.height = height;
@@ -846,7 +894,11 @@ impl<V: Value> Tree<V> {
                 let p = if i > 0 { vals[i - 1] } else { V::zero() };
                 vals[i].put(&p, &mut scratch);
             } else {
-                let p = if i > 0 { (kids[i - 1].ext.off / UNIT) as i64 } else { 0 };
+                let p = if i > 0 {
+                    (kids[i - 1].ext.off / UNIT) as i64
+                } else {
+                    0
+                };
                 put_i(&mut scratch, (kids[i].ext.off / UNIT) as i64 - p);
                 put_u(&mut scratch, kids[i].ext.len as u64);
                 put_u(&mut scratch, kids[i].gen);
@@ -854,7 +906,11 @@ impl<V: Value> Tree<V> {
             }
             sizes.push(scratch.len());
         }
-        let target = if level == 0 { self.leaf_target } else { self.inner_target };
+        let target = if level == 0 {
+            self.leaf_target
+        } else {
+            self.inner_target
+        };
         let total: usize = sizes.iter().sum();
         let pieces = total.div_ceil(target).max(1);
         let each = total.div_ceil(pieces);
@@ -872,8 +928,16 @@ impl<V: Value> Tree<V> {
                 level,
                 gen,
                 keys: keys[start..end].to_vec(),
-                vals: if level == 0 { vals[start..end].to_vec() } else { Vec::new() },
-                kids: if level == 0 { Vec::new() } else { kids[start..end].to_vec() },
+                vals: if level == 0 {
+                    vals[start..end].to_vec()
+                } else {
+                    Vec::new()
+                },
+                kids: if level == 0 {
+                    Vec::new()
+                } else {
+                    kids[start..end].to_vec()
+                },
             };
             let ext = w.write(&envelope::wrap(self.kind, &node.encode()))?;
             let count = node.count();
@@ -950,7 +1014,15 @@ impl<V: Value> Tree<V> {
                 items.push((n.keys[i], n.kids[i]));
                 continue;
             }
-            let sub = self.apply(&n.kids[i], level - 1, n.child_range(i, r), &edits[j..end], gen, w, released)?;
+            let sub = self.apply(
+                &n.kids[i],
+                level - 1,
+                n.child_range(i, r),
+                &edits[j..end],
+                gen,
+                w,
+                released,
+            )?;
             if sub.len() != 1 || sub[0].1 != n.kids[i] {
                 changed = true;
             }
@@ -978,7 +1050,11 @@ impl<V: Value> Tree<V> {
         w: &mut dyn NodeWriter,
         released: &mut Vec<Extent>,
     ) -> Result<()> {
-        let target = if level == 0 { self.leaf_target } else { self.inner_target };
+        let target = if level == 0 {
+            self.leaf_target
+        } else {
+            self.inner_target
+        };
         let small = |c: &Child| c.gen == gen && (c.ext.len as usize) < target / 4;
         let mut i = 0;
         while items.len() > 1 && i < items.len() {
@@ -986,7 +1062,11 @@ impl<V: Value> Tree<V> {
                 i += 1;
                 continue;
             }
-            let (a, b) = if i + 1 < items.len() { (i, i + 1) } else { (i - 1, i) };
+            let (a, b) = if i + 1 < items.len() {
+                (i, i + 1)
+            } else {
+                (i - 1, i)
+            };
             let (mut keys, mut vals, mut kids) = (Vec::new(), Vec::new(), Vec::new());
             for k in a..=b {
                 // A neighbour this commit did not visit is checked here:
@@ -1028,7 +1108,10 @@ impl<V: Value> Tree<V> {
             }
             Some(r) => {
                 let level = self.height - 1;
-                (self.apply(&r, level, KeyRange::ALL, &edits, gen, w, &mut released)?, level)
+                (
+                    self.apply(&r, level, KeyRange::ALL, &edits, gen, w, &mut released)?,
+                    level,
+                )
             }
         };
         while items.len() > 1 {
@@ -1051,7 +1134,10 @@ impl<V: Value> Tree<V> {
         self.height = if root.is_some() { level + 1 } else { 0 };
         self.len = root.map_or(0, |r| r.count);
         self.lock_fresh()?.clear();
-        let mut cache = self.cache.lock().map_err(|_| anyhow::anyhow!("tree cache"))?;
+        let mut cache = self
+            .cache
+            .lock()
+            .map_err(|_| anyhow::anyhow!("tree cache"))?;
         for e in released {
             cache.remove(&e.off);
             w.release(e);
@@ -1101,7 +1187,10 @@ impl<V: Value> BulkLoader<V> {
 
     pub fn push(&mut self, k: u128, v: V, w: &mut dyn NodeWriter) -> Result<()> {
         if self.last.is_some_and(|l| k <= l) {
-            bail!("{}: bulk load keys not ascending", envelope::kind_name(self.kind));
+            bail!(
+                "{}: bulk load keys not ascending",
+                envelope::kind_name(self.kind)
+            );
         }
         self.last = Some(k);
         self.buf.push((k, v));
@@ -1152,7 +1241,11 @@ impl<V: Value> BulkLoader<V> {
                     vals: buf[a..b].iter().map(|e| e.1).collect(),
                     kids: Vec::new(),
                 };
-                (buf[a].0, (b - a) as u64, envelope::wrap(kind, &node.encode()))
+                (
+                    buf[a].0,
+                    (b - a) as u64,
+                    envelope::wrap(kind, &node.encode()),
+                )
             })
             .collect();
         for (k, count, bytes) in nodes {
@@ -1215,21 +1308,70 @@ mod tests {
     fn damaged_nodes_are_errors() {
         use crate::util::fuzz::{mutate, no_panic, Rng};
         let mut rng = Rng(0x7e);
-        let tiles = [Tile::ABSENT, Tile::ROOT, Tile::new(12, 900, 1500).with_part(3), Tile::new(16, 65535, 0)];
+        let tiles = [
+            Tile::ABSENT,
+            Tile::ROOT,
+            Tile::new(12, 900, 1500).with_part(3),
+            Tile::new(16, 65535, 0),
+        ];
         let mut good: Vec<(u8, Vec<u8>)> = Vec::new();
         for level in [0u8, 1, 2] {
             let n = 1 + rng.below(80);
-            let mut keys: Vec<u128> = (0..n).map(|_| rng.next() as u128 * rng.next() as u128).collect();
+            let mut keys: Vec<u128> = (0..n)
+                .map(|_| rng.next() as u128 * rng.next() as u128)
+                .collect();
             keys.sort_unstable();
             keys.dedup();
             let kids: Vec<Child> = keys
                 .iter()
-                .map(|_| Child { ext: Extent { off: rng.next() % (1 << 40) * UNIT, len: 1 + rng.next() as u32 % 9000 }, gen: rng.next() % 1000, count: rng.next() % 100000 })
+                .map(|_| Child {
+                    ext: Extent {
+                        off: rng.next() % (1 << 40) * UNIT,
+                        len: 1 + rng.next() as u32 % 9000,
+                    },
+                    gen: rng.next() % 1000,
+                    count: rng.next() % 100000,
+                })
                 .collect();
             let kids = if level == 0 { Vec::new() } else { kids };
-            let ext: Node<Extent> = Node { level, gen: 5, keys: keys.clone(), vals: if level == 0 { keys.iter().map(|&k| Extent { off: (k as u64 % 1000) * UNIT, len: 77 }).collect() } else { Vec::new() }, kids: kids.clone() };
-            let til: Node<Tile> = Node { level, gen: 6, keys: keys.clone(), vals: if level == 0 { keys.iter().map(|&k| tiles[k as usize % 4]).collect() } else { Vec::new() }, kids: kids.clone() };
-            let set: Node<()> = Node { level, gen: 7, keys: keys.clone(), vals: if level == 0 { vec![(); keys.len()] } else { Vec::new() }, kids };
+            let ext: Node<Extent> = Node {
+                level,
+                gen: 5,
+                keys: keys.clone(),
+                vals: if level == 0 {
+                    keys.iter()
+                        .map(|&k| Extent {
+                            off: (k as u64 % 1000) * UNIT,
+                            len: 77,
+                        })
+                        .collect()
+                } else {
+                    Vec::new()
+                },
+                kids: kids.clone(),
+            };
+            let til: Node<Tile> = Node {
+                level,
+                gen: 6,
+                keys: keys.clone(),
+                vals: if level == 0 {
+                    keys.iter().map(|&k| tiles[k as usize % 4]).collect()
+                } else {
+                    Vec::new()
+                },
+                kids: kids.clone(),
+            };
+            let set: Node<()> = Node {
+                level,
+                gen: 7,
+                keys: keys.clone(),
+                vals: if level == 0 {
+                    vec![(); keys.len()]
+                } else {
+                    Vec::new()
+                },
+                kids,
+            };
             good.push((0, ext.encode()));
             good.push((1, til.encode()));
             good.push((2, set.encode()));
@@ -1244,7 +1386,9 @@ mod tests {
             });
             let wrapped = envelope::wrap(envelope::K_IDMAP_NODE, g);
             let bad = mutate(&mut rng, &wrapped, 0);
-            no_panic(&format!("envelope round {round}"), || drop(envelope::unwrap(envelope::K_IDMAP_NODE, &bad)));
+            no_panic(&format!("envelope round {round}"), || {
+                drop(envelope::unwrap(envelope::K_IDMAP_NODE, &bad))
+            });
         }
     }
 
@@ -1304,12 +1448,21 @@ mod tests {
         // both ends.
         let mut probes: Vec<u128> = vec![0, 1, u128::MAX - 1, u128::MAX];
         for (i, &(k, _)) in want.iter().enumerate().step_by(7) {
-            probes.extend([k, k.saturating_sub(1), k + 1, k.wrapping_mul(31).wrapping_add(i as u128)]);
+            probes.extend([
+                k,
+                k.saturating_sub(1),
+                k + 1,
+                k.wrapping_mul(31).wrapping_add(i as u128),
+            ]);
         }
         for p in probes {
             let floor = model.range(..=p).next_back().map(|(k, v)| (*k, *v));
             assert_eq!(t.floor(p).unwrap(), floor, "floor of {p}");
-            let next = if p == u128::MAX { None } else { model.range(p + 1..).next().map(|(k, v)| (*k, *v)) };
+            let next = if p == u128::MAX {
+                None
+            } else {
+                model.range(p + 1..).next().map(|(k, v)| (*k, *v))
+            };
             assert_eq!(t.next_after(p).unwrap(), next, "next after {p}");
         }
         // Every live node is reachable and nothing reachable was released.
@@ -1364,7 +1517,11 @@ mod tests {
                     break;
                 }
                 let lo = (rng.next() % 50_000) as u128 * 1000;
-                let k = model.range(lo..).next().map(|e| *e.0).unwrap_or(*model.keys().next().unwrap());
+                let k = model
+                    .range(lo..)
+                    .next()
+                    .map(|e| *e.0)
+                    .unwrap_or(*model.keys().next().unwrap());
                 assert_eq!(t.remove(k).unwrap(), model.remove(&k));
             }
             // A missing key and a key removed twice.
@@ -1377,7 +1534,8 @@ mod tests {
                 check(&t, &model, &mem);
                 // Reopen from the root, as a reader of the file does.
                 let (root, h) = t.root();
-                let mut r: Tree<Extent> = Tree::open(envelope::K_DIR_NODE, src.clone(), root, h).unwrap();
+                let mut r: Tree<Extent> =
+                    Tree::open(envelope::K_DIR_NODE, src.clone(), root, h).unwrap();
                 r.leaf_target = leaf;
                 r.inner_target = inner;
                 check(&r, &model, &mem);
@@ -1394,7 +1552,10 @@ mod tests {
                 assert_eq!(t.get(a).unwrap(), model.get(&a).copied());
             }
         }
-        assert!(heights.iter().any(|&h| h >= min_height), "tree never grew: {heights:?}");
+        assert!(
+            heights.iter().any(|&h| h >= min_height),
+            "tree never grew: {heights:?}"
+        );
         // Remove everything: the tree ends empty with no nodes.
         let keys: Vec<u128> = model.keys().copied().collect();
         for k in keys {
@@ -1426,16 +1587,25 @@ mod tests {
     #[test]
     fn shrinking_commit_reads_its_own_nodes() {
         for keep in [1u128, 3, 40, 200] {
-            let dir = std::env::temp_dir().join(format!("mosaic-tree-shrink-{}-{keep}", std::process::id()));
+            let dir = std::env::temp_dir()
+                .join(format!("mosaic-tree-shrink-{}-{keep}", std::process::id()));
             std::fs::create_dir_all(&dir).unwrap();
             let src = Arc::new(Source::create(&dir.join("t")).unwrap());
-            let mut mem = Mem { src: src.clone(), end: 0, live: HashMap::new(), held: Vec::new() };
+            let mut mem = Mem {
+                src: src.clone(),
+                end: 0,
+                live: HashMap::new(),
+                held: Vec::new(),
+            };
             let mut t: Tree<Extent> = Tree::empty(envelope::K_DIR_NODE, src.clone());
             t.leaf_target = 64;
             t.inner_target = 96;
             let mut model = BTreeMap::new();
             for k in 0..3000u128 {
-                let v = Extent { off: k as u64 * 32, len: 1 };
+                let v = Extent {
+                    off: k as u64 * 32,
+                    len: 1,
+                };
                 t.insert(k * 10, v).unwrap();
                 model.insert(k * 10, v);
             }
@@ -1448,7 +1618,10 @@ mod tests {
                 t.remove(k * 10).unwrap();
                 model.remove(&(k * 10));
             }
-            let v = Extent { off: 7 * 32, len: 2 };
+            let v = Extent {
+                off: 7 * 32,
+                len: 2,
+            };
             t.insert(2999 * 10, v).unwrap();
             model.insert(2999 * 10, v);
             t.commit(2, &mut mem).unwrap();
@@ -1490,9 +1663,16 @@ mod tests {
             vals: vec![Extent::default()],
             kids: vec![],
         };
-        src.write_at(&envelope::wrap(envelope::K_DIR_NODE, &other.encode()), victim).unwrap();
+        src.write_at(
+            &envelope::wrap(envelope::K_DIR_NODE, &other.encode()),
+            victim,
+        )
+        .unwrap();
         let err = r.range(0, u128::MAX).unwrap_err().to_string();
-        assert!(err.contains("reused") || err.contains("checksum") || err.contains("outside"), "{err}");
+        assert!(
+            err.contains("reused") || err.contains("checksum") || err.contains("outside"),
+            "{err}"
+        );
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -1598,9 +1778,16 @@ mod tests {
         fn put<V: Value>(&mut self, n: &Node<V>) -> Child {
             let b = envelope::wrap(envelope::K_IDMAP_NODE, &n.encode());
             self.src.write_at(&b, self.at).unwrap();
-            let ext = Extent { off: self.at, len: b.len() as u32 };
+            let ext = Extent {
+                off: self.at,
+                len: b.len() as u32,
+            };
             self.at += (b.len() as u64).div_ceil(UNIT) * UNIT;
-            Child { ext, gen: n.gen, count: n.count() }
+            Child {
+                ext,
+                gen: n.gen,
+                count: n.count(),
+            }
         }
     }
 
@@ -1613,14 +1800,30 @@ mod tests {
     fn shared_subtrees_are_errors() {
         let dir = std::env::temp_dir().join(format!("mosaic-tree-dag-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let mut raw = Raw { src: Arc::new(Source::create(&dir.join("t")).unwrap()), at: 8192 };
-        let leaf = Node::<Tile> { level: 0, gen: 1, keys: vec![5], vals: vec![Tile::ROOT], kids: vec![] };
+        let mut raw = Raw {
+            src: Arc::new(Source::create(&dir.join("t")).unwrap()),
+            at: 8192,
+        };
+        let leaf = Node::<Tile> {
+            level: 0,
+            gen: 1,
+            keys: vec![5],
+            vals: vec![Tile::ROOT],
+            kids: vec![],
+        };
         let mut below = raw.put(&leaf);
         for level in 1..=30u8 {
-            let n = Node::<Tile> { level, gen: 1, keys: vec![0, 10], vals: vec![], kids: vec![below, below] };
+            let n = Node::<Tile> {
+                level,
+                gen: 1,
+                keys: vec![0, 10],
+                vals: vec![],
+                kids: vec![below, below],
+            };
             below = raw.put(&n);
         }
-        let t: Tree<Tile> = Tree::open(envelope::K_IDMAP_NODE, raw.src.clone(), below.ext, 31).unwrap();
+        let t: Tree<Tile> =
+            Tree::open(envelope::K_IDMAP_NODE, raw.src.clone(), below.ext, 31).unwrap();
         let err = t.node_extents().unwrap_err().to_string();
         assert!(err.contains("outside the range"), "{err}");
         assert!(t.range(0, u128::MAX).is_err());
@@ -1635,15 +1838,43 @@ mod tests {
     fn empty_leaf_takes_an_update() {
         let dir = std::env::temp_dir().join(format!("mosaic-tree-empty-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let mut raw = Raw { src: Arc::new(Source::create(&dir.join("t")).unwrap()), at: 8192 };
-        let empty = raw.put(&Node::<Tile> { level: 0, gen: 1, keys: vec![], vals: vec![], kids: vec![] });
-        let full = raw.put(&Node::<Tile> { level: 0, gen: 1, keys: vec![15], vals: vec![Tile::ROOT], kids: vec![] });
-        let root = raw.put(&Node::<Tile> { level: 1, gen: 1, keys: vec![0, 10], vals: vec![], kids: vec![empty, full] });
-        let mut t: Tree<Tile> = Tree::open(envelope::K_IDMAP_NODE, raw.src.clone(), root.ext, 2).unwrap();
+        let mut raw = Raw {
+            src: Arc::new(Source::create(&dir.join("t")).unwrap()),
+            at: 8192,
+        };
+        let empty = raw.put(&Node::<Tile> {
+            level: 0,
+            gen: 1,
+            keys: vec![],
+            vals: vec![],
+            kids: vec![],
+        });
+        let full = raw.put(&Node::<Tile> {
+            level: 0,
+            gen: 1,
+            keys: vec![15],
+            vals: vec![Tile::ROOT],
+            kids: vec![],
+        });
+        let root = raw.put(&Node::<Tile> {
+            level: 1,
+            gen: 1,
+            keys: vec![0, 10],
+            vals: vec![],
+            kids: vec![empty, full],
+        });
+        let mut t: Tree<Tile> =
+            Tree::open(envelope::K_IDMAP_NODE, raw.src.clone(), root.ext, 2).unwrap();
         t.insert(3, Tile::ROOT).unwrap();
         t.remove(3).unwrap();
-        let mut mem = Mem { src: raw.src.clone(), end: 1 << 20, live: HashMap::new(), held: Vec::new() };
-        mem.live.extend([(empty.ext.off, 0), (full.ext.off, 0), (root.ext.off, 0)]);
+        let mut mem = Mem {
+            src: raw.src.clone(),
+            end: 1 << 20,
+            live: HashMap::new(),
+            held: Vec::new(),
+        };
+        mem.live
+            .extend([(empty.ext.off, 0), (full.ext.off, 0), (root.ext.off, 0)]);
         t.commit(2, &mut mem).unwrap();
         mem.flush();
         assert_eq!(t.range(0, u128::MAX).unwrap(), vec![(15, Tile::ROOT)]);
@@ -1658,16 +1889,38 @@ mod tests {
     fn damaged_neighbours_are_not_merged() {
         let dir = std::env::temp_dir().join(format!("mosaic-tree-merge-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let mut raw = Raw { src: Arc::new(Source::create(&dir.join("t")).unwrap()), at: 8192 };
-        let leaf = |keys: Vec<u128>| Node::<Tile> { level: 0, gen: 1, vals: vec![Tile::ROOT; keys.len()], keys, kids: vec![] };
+        let mut raw = Raw {
+            src: Arc::new(Source::create(&dir.join("t")).unwrap()),
+            at: 8192,
+        };
+        let leaf = |keys: Vec<u128>| Node::<Tile> {
+            level: 0,
+            gen: 1,
+            vals: vec![Tile::ROOT; keys.len()],
+            keys,
+            kids: vec![],
+        };
         let a = raw.put(&leaf(vec![10, 11, 12]));
         // Should hold keys from 100 on.
         let b = raw.put(&leaf(vec![5, 6]));
-        let root = raw.put(&Node::<Tile> { level: 1, gen: 1, keys: vec![0, 100], vals: vec![], kids: vec![a, b] });
-        let mut t: Tree<Tile> = Tree::open(envelope::K_IDMAP_NODE, raw.src.clone(), root.ext, 2).unwrap();
+        let root = raw.put(&Node::<Tile> {
+            level: 1,
+            gen: 1,
+            keys: vec![0, 100],
+            vals: vec![],
+            kids: vec![a, b],
+        });
+        let mut t: Tree<Tile> =
+            Tree::open(envelope::K_IDMAP_NODE, raw.src.clone(), root.ext, 2).unwrap();
         t.remove(11).unwrap();
-        let mut mem = Mem { src: raw.src.clone(), end: 1 << 20, live: HashMap::new(), held: Vec::new() };
-        mem.live.extend([(a.ext.off, 0), (b.ext.off, 0), (root.ext.off, 0)]);
+        let mut mem = Mem {
+            src: raw.src.clone(),
+            end: 1 << 20,
+            live: HashMap::new(),
+            held: Vec::new(),
+        };
+        mem.live
+            .extend([(a.ext.off, 0), (b.ext.off, 0), (root.ext.off, 0)]);
         let err = t.commit(2, &mut mem).unwrap_err().to_string();
         assert!(err.contains("outside the range"), "{err}");
         std::fs::remove_dir_all(&dir).ok();

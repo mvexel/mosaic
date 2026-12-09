@@ -168,8 +168,10 @@ impl RankSet {
                 Body::Bits(w, b) => w.len() * 8 + b.len() * 2,
             })
             .sum();
-        (bodies + self.chunks.len() * std::mem::size_of::<Chunk>() + self.index.len() * 4 + self.far.len() * 16)
-            as u64
+        (bodies
+            + self.chunks.len() * std::mem::size_of::<Chunk>()
+            + self.index.len() * 4
+            + self.far.len() * 16) as u64
     }
 }
 
@@ -413,12 +415,27 @@ mod tests {
     #[test]
     fn very_large_ids() {
         let dir = std::env::temp_dir().join(format!("mosaic-nodeidx-l-{}", std::process::id()));
-        let ids = [0, 5, (1 << 40) - 1, 1 << 40, (1 << 40) + 70_000, (1 << 48) + 5, (1 << 62) - 1];
+        let ids = [
+            0,
+            5,
+            (1 << 40) - 1,
+            1 << 40,
+            (1 << 40) + 70_000,
+            (1 << 48) + 5,
+            (1 << 62) - 1,
+        ];
         let idx = index_of(&dir, &ids);
         for &id in &ids {
             assert_eq!(idx.lookup(id), Some((id as i32, -(id as i32))), "{id}");
         }
-        for id in [6, (1 << 40) + 1, (1 << 48) + 4, 1 << 50, (1 << 62) - 2, i64::MAX] {
+        for id in [
+            6,
+            (1 << 40) + 1,
+            (1 << 48) + 4,
+            1 << 50,
+            (1 << 62) - 2,
+            i64::MAX,
+        ] {
             assert_eq!(idx.lookup(id), None, "{id}");
         }
         assert!(idx.set_bytes() < 1 << 20, "{}", idx.set_bytes());
@@ -439,8 +456,15 @@ mod tests {
         a.append(&[1, 2], &[[10, 10], [20, 20]]).unwrap();
         b.append(&[1, 2], &[[-10, -10], [-20, -20]]).unwrap();
         let (a, b) = (a.finish().unwrap(), b.finish().unwrap());
-        assert_eq!((a.lookup(2), b.lookup(2)), (Some((20, 20)), Some((-20, -20))));
-        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0, "scratch files left");
+        assert_eq!(
+            (a.lookup(2), b.lookup(2)),
+            (Some((20, 20)), Some((-20, -20)))
+        );
+        assert_eq!(
+            std::fs::read_dir(&dir).unwrap().count(),
+            0,
+            "scratch files left"
+        );
         std::fs::remove_dir_all(&dir).ok();
     }
 }

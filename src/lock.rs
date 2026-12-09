@@ -160,7 +160,8 @@ impl Shared {
             let Some(s) = got else {
                 bail!("lock file: all {SLOTS} reader slots are in use");
             };
-            self.slot_word(s, 1).store(std::process::id() as u64, Ordering::SeqCst);
+            self.slot_word(s, 1)
+                .store(std::process::id() as u64, Ordering::SeqCst);
             self.slot_word(s, 2).store(nonce(), Ordering::SeqCst);
             st.slot = Some(s);
         }
@@ -203,7 +204,11 @@ impl Shared {
         let mut v = Vec::new();
         for s in 0..SLOTS {
             let g = self.slot_word(s, 0).load(Ordering::SeqCst);
-            let live = if Some(s) == st.slot { g != 0 } else { g != 0 && held_elsewhere(&self.file, Self::slot_byte(s))? };
+            let live = if Some(s) == st.slot {
+                g != 0
+            } else {
+                g != 0 && held_elsewhere(&self.file, Self::slot_byte(s))?
+            };
             if live {
                 v.push((s, g, self.slot_word(s, 1).load(Ordering::SeqCst)));
             }
@@ -228,7 +233,9 @@ fn nonce() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos() as u64)
         .unwrap_or(0);
-    xxhash_rust::xxh3::xxh3_64(&[t.to_le_bytes(), (std::process::id() as u64).to_le_bytes()].concat())
+    xxhash_rust::xxh3::xxh3_64(
+        &[t.to_le_bytes(), (std::process::id() as u64).to_le_bytes()].concat(),
+    )
 }
 
 /// Where the lock file of a data file may be: next to the name it was
@@ -236,7 +243,10 @@ fn nonce() -> u64 {
 /// as in version 1.0 of the format: processes that open one file by
 /// different names do not see each other.
 fn candidates(path: &Path, key: (u64, u64)) -> Vec<PathBuf> {
-    let mut name = path.file_name().map(|n| n.to_os_string()).unwrap_or_default();
+    let mut name = path
+        .file_name()
+        .map(|n| n.to_os_string())
+        .unwrap_or_default();
     name.push(".lock");
     let mut v = vec![path.with_file_name(name)];
     if let Some(d) = std::env::var_os("MOSAIC_LOCK_DIR") {
@@ -261,7 +271,11 @@ fn open_lock_file(path: &Path, key: (u64, u64)) -> Result<Option<(File, PathBuf)
             .open(&p);
         match r {
             Ok(f) => return Ok(Some((f, p))),
-            Err(e) if matches!(e.raw_os_error(), Some(libc::EACCES | libc::EPERM | libc::EROFS | libc::ENOENT)) => {}
+            Err(e)
+                if matches!(
+                    e.raw_os_error(),
+                    Some(libc::EACCES | libc::EPERM | libc::EROFS | libc::ENOENT)
+                ) => {}
             Err(e) if e.raw_os_error() == Some(libc::ELOOP) => {
                 bail!("lock file {} is a symbolic link; remove it", p.display())
             }
@@ -277,12 +291,16 @@ fn open_lock_file(path: &Path, key: (u64, u64)) -> Result<Option<(File, PathBuf)
 /// size whose header is damaged is a lock file too, and is rewritten.
 fn check_lock_file(file: &File, p: &Path) -> Result<()> {
     use std::os::unix::fs::FileExt;
-    let md = file.metadata().with_context(|| format!("lock file {}", p.display()))?;
+    let md = file
+        .metadata()
+        .with_context(|| format!("lock file {}", p.display()))?;
     if !md.is_file() {
         bail!("lock file {} is not a regular file", p.display());
     }
     let mut h = [0u8; 16];
-    let n = file.read_at(&mut h, 0).with_context(|| format!("lock file {}", p.display()))?;
+    let n = file
+        .read_at(&mut h, 0)
+        .with_context(|| format!("lock file {}", p.display()))?;
     let h = &h[..n];
     let zero = h.iter().all(|&b| b == 0);
     let ours = h.len() >= 12 && &h[..8] == MAGIC;
@@ -293,7 +311,10 @@ fn check_lock_file(file: &File, p: &Path) -> Result<()> {
         );
     }
     if !zero && !ours && md.len() != SIZE as u64 {
-        bail!("{} is not a Mosaic lock file; not overwriting it", p.display());
+        bail!(
+            "{} is not a Mosaic lock file; not overwriting it",
+            p.display()
+        );
     }
     Ok(())
 }
@@ -314,8 +335,16 @@ fn shared(path: &Path, data: &File) -> Result<Option<Arc<Shared>>> {
     if file.metadata()?.len() < SIZE as u64 {
         file.set_len(SIZE as u64).context("lock file: size")?;
     }
-    let map = memmap2::MmapOptions::new().len(SIZE).map_raw(&file).context("lock file: map")?;
-    let s = Arc::new(Shared { key: Mutex::new(key), file, map, st: Mutex::new(State::default()) });
+    let map = memmap2::MmapOptions::new()
+        .len(SIZE)
+        .map_raw(&file)
+        .context("lock file: map")?;
+    let s = Arc::new(Shared {
+        key: Mutex::new(key),
+        file,
+        map,
+        st: Mutex::new(State::default()),
+    });
     // Every opener writes the same header; a header naming another file is
     // left from a file that was replaced, and is rewritten.
     let header_ok = s.word(0).load(Ordering::SeqCst) == u64::from_le_bytes(*MAGIC)
@@ -325,7 +354,8 @@ fn shared(path: &Path, data: &File) -> Result<Option<Arc<Shared>>> {
         s.word(8).store(1, Ordering::SeqCst);
         s.word(16).store(key.0, Ordering::SeqCst);
         s.word(24).store(key.1, Ordering::SeqCst);
-        s.word(0).store(u64::from_le_bytes(*MAGIC), Ordering::SeqCst);
+        s.word(0)
+            .store(u64::from_le_bytes(*MAGIC), Ordering::SeqCst);
     }
     reg.push(s.clone());
     Ok(Some(s))

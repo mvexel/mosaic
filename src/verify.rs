@@ -88,7 +88,14 @@ type Err<'a> = &'a (dyn Fn(&dyn Fn() -> String) + Sync);
 
 /// Decode every block with `mask` on the thread pool, folding into one `T`
 /// per thread, then merging those.
-fn scan<T, F, M>(store: &Store, blocks: &[(Tile, Extent)], mask: u32, init: fn() -> T, f: F, merge: M) -> Result<T>
+fn scan<T, F, M>(
+    store: &Store,
+    blocks: &[(Tile, Extent)],
+    mask: u32,
+    init: fn() -> T,
+    f: F,
+    merge: M,
+) -> Result<T>
 where
     T: Send,
     F: Fn(&mut T, u32, Tile, &[u8], &Batch, &mut Decoder) -> Result<()> + Sync,
@@ -204,34 +211,41 @@ fn check_idmap<T: Sync>(
             err(&|| format!("{name} {} is stored twice", item(&w[0]).0));
         }
     }
-    list.par_chunks(1 << 16).try_for_each(|chunk| -> Result<()> {
-        // The run holding the first ID, then every run that starts inside
-        // the chunk.
-        let (first, last) = (item(&chunk[0]).0 as u128, item(&chunk[chunk.len() - 1]).0 as u128);
-        let mut runs: Vec<(u128, Tile)> = tree.floor(first)?.into_iter().collect();
-        runs.extend(tree.range(first + 1, last + 1)?);
-        let mut r = 0;
-        for x in chunk {
-            let (id, bi) = item(x);
-            while r + 1 < runs.len() && runs[r + 1].0 <= id as u128 {
-                r += 1;
+    list.par_chunks(1 << 16)
+        .try_for_each(|chunk| -> Result<()> {
+            // The run holding the first ID, then every run that starts inside
+            // the chunk.
+            let (first, last) = (
+                item(&chunk[0]).0 as u128,
+                item(&chunk[chunk.len() - 1]).0 as u128,
+            );
+            let mut runs: Vec<(u128, Tile)> = tree.floor(first)?.into_iter().collect();
+            runs.extend(tree.range(first + 1, last + 1)?);
+            let mut r = 0;
+            for x in chunk {
+                let (id, bi) = item(x);
+                while r + 1 < runs.len() && runs[r + 1].0 <= id as u128 {
+                    r += 1;
+                }
+                let want = blocks[bi as usize].0;
+                let got = match runs.get(r) {
+                    Some(&(k, t)) if k <= id as u128 => t,
+                    _ => Tile::ABSENT,
+                };
+                if got != want {
+                    err(&|| format!("ID map: {name} {id} is in {want:?}, the map says {got:?}"));
+                }
             }
-            let want = blocks[bi as usize].0;
-            let got = match runs.get(r) {
-                Some(&(k, t)) if k <= id as u128 => t,
-                _ => Tile::ABSENT,
-            };
-            if got != want {
-                err(&|| format!("ID map: {name} {id} is in {want:?}, the map says {got:?}"));
-            }
-        }
-        Ok(())
-    })
+            Ok(())
+        })
 }
 
 pub fn verify_with(store: &Store, budget: u64) -> Result<VerifyReport> {
     let mut rep = VerifyReport::default();
-    let errs = Mutex::new(Errors { count: 0, first: Vec::new() });
+    let errs = Mutex::new(Errors {
+        count: 0,
+        first: Vec::new(),
+    });
     let err = |msg: &dyn Fn() -> String| {
         if let Ok(mut e) = errs.lock() {
             e.add(msg);
@@ -287,7 +301,13 @@ pub fn verify_with(store: &Store, budget: u64) -> Result<VerifyReport> {
             let mut boxes = Vec::new();
             dec.rel_boxes(bytes, &mut boxes)?;
             if boxes.len() != b.r_id.len() {
-                err(&|| format!("block {root:?}: {} relation boxes for {} relations", boxes.len(), b.r_id.len()));
+                err(&|| {
+                    format!(
+                        "block {root:?}: {} relation boxes for {} relations",
+                        boxes.len(),
+                        b.r_id.len()
+                    )
+                });
             }
             for r in 0..b.r_id.len() {
                 let id = b.r_id[r];
@@ -316,7 +336,8 @@ pub fn verify_with(store: &Store, budget: u64) -> Result<VerifyReport> {
                     if ty == MEMBER_WAY {
                         out.member_ways.push(mid);
                         // The member's coordinates, and a map entry.
-                        *out.way_hist.entry(bucket(mid)).or_insert(0) += VERTEX_BYTES * held + MEMBER_WAY_BYTES;
+                        *out.way_hist.entry(bucket(mid)).or_insert(0) +=
+                            VERTEX_BYTES * held + MEMBER_WAY_BYTES;
                     }
                     out.refs.push(ref_key(ty as usize, mid, REL, id)?);
                 }
@@ -349,7 +370,12 @@ pub fn verify_with(store: &Store, budget: u64) -> Result<VerifyReport> {
     rep.members_without_geometry = st.bare;
     rep.ring_relations = st.rings;
     if rep.counts != store.sb.counts {
-        err(&|| format!("superblock counts {:?}, blocks hold {:?}", store.sb.counts, rep.counts));
+        err(&|| {
+            format!(
+                "superblock counts {:?}, blocks hold {:?}",
+                store.sb.counts, rep.counts
+            )
+        });
     }
     {
         let mut tiles: HashMap<Tile, u64> = HashMap::new();
@@ -359,7 +385,14 @@ pub fn verify_with(store: &Store, budget: u64) -> Result<VerifyReport> {
         rep.split_tiles = tiles.values().filter(|&&n| n > 1).count() as u64;
         rep.most_parts = tiles.values().copied().max().unwrap_or(0);
     }
-    let Structure { node_hist, way_hist, mut rels, mut refs, mut member_ways, .. } = st;
+    let Structure {
+        node_hist,
+        way_hist,
+        mut rels,
+        mut refs,
+        mut member_ways,
+        ..
+    } = st;
     rels.par_sort_unstable();
     check_idmap(store, &blocks, REL, &rels, |&x| x, err)?;
     drop(rels);
@@ -399,7 +432,12 @@ pub fn verify_with(store: &Store, budget: u64) -> Result<VerifyReport> {
         )?;
         nodes.par_sort_unstable_by_key(|n| n.0);
         check_idmap(store, &blocks, NODE, &nodes, |n| (n.0, n.3), err)?;
-        let lookup = |id: i64| nodes.binary_search_by_key(&id, |n| n.0).ok().map(|i| (nodes[i].1, nodes[i].2));
+        let lookup = |id: i64| {
+            nodes
+                .binary_search_by_key(&id, |n| n.0)
+                .ok()
+                .map(|i| (nodes[i].1, nodes[i].2))
+        };
         #[derive(Default)]
         struct Refs {
             vertices: u64,
@@ -423,7 +461,12 @@ pub fn verify_with(store: &Store, budget: u64) -> Result<VerifyReport> {
                         let have = (lons[i] != NO_COORD).then_some((lons[i], lats[i]));
                         let want = lookup(refs[i]);
                         if have != want {
-                            err(&|| format!("way {id}: node {} is at {want:?}, the way holds {have:?}", refs[i]));
+                            err(&|| {
+                                format!(
+                                    "way {id}: node {} is at {want:?}, the way holds {have:?}",
+                                    refs[i]
+                                )
+                            });
                         }
                         if have.is_none() {
                             out.missing += 1;
@@ -444,7 +487,9 @@ pub fn verify_with(store: &Store, budget: u64) -> Result<VerifyReport> {
                             None => lons.is_empty(),
                         };
                         if !ok {
-                            err(&|| format!("relation {}: geometry of member node {mid} differs from the node", b.r_id[r]));
+                            err(&|| {
+                                format!("relation {}: geometry of member node {mid} differs from the node", b.r_id[r])
+                            });
                         }
                     }
                 }
@@ -481,7 +526,10 @@ pub fn verify_with(store: &Store, budget: u64) -> Result<VerifyReport> {
                     if in_range(id) {
                         out.0.push((id, bi));
                         if is_member(id) {
-                            out.1.insert(id, (b.way_lons(w as u32).to_vec(), b.way_lats(w as u32).to_vec()));
+                            out.1.insert(
+                                id,
+                                (b.way_lons(w as u32).to_vec(), b.way_lats(w as u32).to_vec()),
+                            );
                         }
                     }
                 }
@@ -583,8 +631,10 @@ pub fn verify_with(store: &Store, budget: u64) -> Result<VerifyReport> {
     // which the allocation unit accounts for, so the comparison is made in
     // units. Listing the extents in use loads every tree node.
     let live = store.live_extents()?;
-    let mut spans: Vec<(u64, u64, &'static str)> =
-        live.iter().map(|&(e, what)| (e.off / UNIT, e.units(), what)).collect();
+    let mut spans: Vec<(u64, u64, &'static str)> = live
+        .iter()
+        .map(|&(e, what)| (e.off / UNIT, e.units(), what))
+        .collect();
     rep.live_extents = spans.len() as u64;
     rep.live_bytes = live.iter().map(|e| e.0.len as u64).sum();
     let free = store.alloc.free_list();
@@ -608,13 +658,20 @@ pub fn verify_with(store: &Store, budget: u64) -> Result<VerifyReport> {
         leaked += end - at;
     }
     if leaked > 0 {
-        err(&|| format!("{leaked} units ({} bytes) are neither in use nor free", leaked * UNIT));
+        err(&|| {
+            format!(
+                "{leaked} units ({} bytes) are neither in use nor free",
+                leaked * UNIT
+            )
+        });
     }
     rep.slack_bytes = ((end - crate::store::DATA_START / UNIT) * UNIT)
         .saturating_sub(rep.live_bytes)
         .saturating_sub(rep.free_bytes);
 
-    let e = errs.into_inner().map_err(|_| anyhow::anyhow!("error list poisoned"))?;
+    let e = errs
+        .into_inner()
+        .map_err(|_| anyhow::anyhow!("error list poisoned"))?;
     rep.errors = e.count;
     rep.messages = e.first;
     Ok(rep)
@@ -626,7 +683,9 @@ mod tests {
 
     #[test]
     fn ranges_cover_every_id_within_the_budget() {
-        let hist: HashMap<u64, u64> = [(0, 100), (1, 100), (5, 250), (9, 10), (1 << 40, 50)].into_iter().collect();
+        let hist: HashMap<u64, u64> = [(0, 100), (1, 100), (5, 250), (9, 10), (1 << 40, 50)]
+            .into_iter()
+            .collect();
         let r = ranges(&hist, 220);
         assert_eq!(r.first().unwrap().0, 0);
         assert_eq!(r.last().unwrap().1, i64::MAX);

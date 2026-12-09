@@ -394,7 +394,9 @@ impl Batch {
     pub fn rel_weight(&self, row: u32) -> u32 {
         let mut w = 16u32.saturating_add(self.r_tag[row as usize].len.saturating_mul(4));
         for m in self.r_mem[row as usize].range() {
-            w = w.saturating_add(4).saturating_add(self.m_geom[m].len.saturating_mul(4));
+            w = w
+                .saturating_add(4)
+                .saturating_add(self.m_geom[m].len.saturating_mul(4));
         }
         w
     }

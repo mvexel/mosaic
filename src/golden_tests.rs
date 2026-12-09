@@ -16,7 +16,9 @@ use crate::verify;
 use std::path::{Path, PathBuf};
 
 fn data(name: &str) -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data").join(name)
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/data")
+        .join(name)
 }
 
 fn scratch(name: &str) -> PathBuf {
@@ -55,7 +57,11 @@ fn golden_files_read_back() {
     let (d, _) = digest_mosaic(&s, false).unwrap();
     assert_eq!(show(&d), expected("fixture"));
     let (src, _) = digest_pbf(&data("fixture.osm.pbf"), false).unwrap();
-    assert_eq!(show(&d), show(&src), "the file does not read back to its source");
+    assert_eq!(
+        show(&d),
+        show(&src),
+        "the file does not read back to its source"
+    );
     let rep = verify::verify_with(&s, 1 << 16).unwrap();
     assert_eq!(rep.errors, 0, "{:#?}", rep.messages);
 
@@ -82,10 +88,17 @@ fn golden_build_is_byte_identical() {
             tmp: dir.clone(),
             sync: false,
         };
-        let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap();
-        pool.install(|| build(&data("fixture.osm.pbf"), &out, &opts)).unwrap();
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .build()
+            .unwrap();
+        pool.install(|| build(&data("fixture.osm.pbf"), &out, &opts))
+            .unwrap();
         let got = std::fs::read(&out).unwrap();
-        assert!(got == want, "a build with {threads} threads differs from tests/data/fixture.mosaic");
+        assert!(
+            got == want,
+            "a build with {threads} threads differs from tests/data/fixture.mosaic"
+        );
     }
     std::fs::remove_dir_all(&dir).ok();
 }
@@ -111,12 +124,19 @@ fn file_size_child() {
         return;
     };
     let mut it = job.split('|');
-    let (mode, path, limit) = (it.next().unwrap(), PathBuf::from(it.next().unwrap()), it.next().unwrap());
+    let (mode, path, limit) = (
+        it.next().unwrap(),
+        PathBuf::from(it.next().unwrap()),
+        it.next().unwrap(),
+    );
     let limit: u64 = limit.parse().unwrap();
     // SAFETY: plain calls that change this process's own limits.
     unsafe {
         libc::signal(libc::SIGXFSZ, libc::SIG_IGN);
-        let r = libc::rlimit { rlim_cur: limit as libc::rlim_t, rlim_max: limit as libc::rlim_t };
+        let r = libc::rlimit {
+            rlim_cur: limit as libc::rlim_t,
+            rlim_max: limit as libc::rlim_t,
+        };
         assert_eq!(libc::setrlimit(libc::RLIMIT_FSIZE, &r), 0);
     }
     let r = if mode == "apply" {
@@ -151,8 +171,16 @@ fn file_size_child() {
 /// Whether `file_size_child` succeeded.
 fn with_file_size(mode: &str, path: &Path, limit: u64) -> bool {
     let st = std::process::Command::new(std::env::current_exe().unwrap())
-        .args(["golden_tests::file_size_child", "--exact", "--nocapture", "--test-threads=1"])
-        .env("MOSAIC_FSIZE_CHILD", format!("{mode}|{}|{limit}", path.display()))
+        .args([
+            "golden_tests::file_size_child",
+            "--exact",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env(
+            "MOSAIC_FSIZE_CHILD",
+            format!("{mode}|{}|{limit}", path.display()),
+        )
         .stdout(std::process::Stdio::null())
         .status()
         .unwrap();
@@ -182,7 +210,11 @@ fn full_disks_leave_the_old_state() {
         failures += 1;
         let s = Store::open(&p, false).unwrap();
         let (d, _) = digest_mosaic(&s, false).unwrap();
-        assert_eq!(show(&d), expected("fixture"), "after a failed apply with {extra} bytes of room");
+        assert_eq!(
+            show(&d),
+            expected("fixture"),
+            "after a failed apply with {extra} bytes of room"
+        );
         let rep = verify::verify_with(&s, 1 << 16).unwrap();
         assert_eq!(rep.errors, 0, "{:#?}", rep.messages);
     }
@@ -194,32 +226,53 @@ fn full_disks_leave_the_old_state() {
 
     let out = dir.join("built.mosaic");
     for limit in [20_000, 100_000, 200_000] {
-        assert!(!with_file_size("build", &out, limit), "a build in {limit} bytes");
-        assert!(Store::open(&out, false).is_err(), "a failed build left a file that opens");
+        assert!(
+            !with_file_size("build", &out, limit),
+            "a build in {limit} bytes"
+        );
+        assert!(
+            Store::open(&out, false).is_err(),
+            "a failed build left a file that opens"
+        );
     }
     assert!(with_file_size("build", &out, 1 << 30));
-    assert_eq!(std::fs::read(&out).unwrap(), std::fs::read(data("fixture.mosaic")).unwrap());
+    assert_eq!(
+        std::fs::read(&out).unwrap(),
+        std::fs::read(data("fixture.mosaic")).unwrap()
+    );
 
     // Found by review: a build over a file that was there truncated it
     // first, and a build that then failed left nothing that opens. The old
     // file now stays as it was, whatever write fails.
     let names = || {
-        let mut v: Vec<String> =
-            std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+        let mut v: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
         v.sort();
         v
     };
     let before = names();
     std::fs::copy(data("fixture-applied.mosaic"), &out).unwrap();
     for limit in [20_000, 100_000, 150_000, 180_000, 200_000] {
-        assert!(!with_file_size("build", &out, limit), "a build in {limit} bytes");
+        assert!(
+            !with_file_size("build", &out, limit),
+            "a build in {limit} bytes"
+        );
         let s = Store::open(&out, false).unwrap();
         let (d, _) = digest_mosaic(&s, false).unwrap();
-        assert_eq!(show(&d), expected("fixture-applied"), "after a failed build in {limit} bytes");
+        assert_eq!(
+            show(&d),
+            expected("fixture-applied"),
+            "after a failed build in {limit} bytes"
+        );
         assert_eq!(names(), before, "a failed build left a file behind");
     }
     assert!(with_file_size("build", &out, 1 << 30));
-    assert_eq!(std::fs::read(&out).unwrap(), std::fs::read(data("fixture.mosaic")).unwrap());
+    assert_eq!(
+        std::fs::read(&out).unwrap(),
+        std::fs::read(data("fixture.mosaic")).unwrap()
+    );
     assert_eq!(names(), before);
     std::fs::remove_dir_all(&dir).ok();
 }
@@ -247,17 +300,31 @@ fn a_block_bound_of_zero_applies() {
 #[test]
 fn fuzz_regressions() {
     let out = std::process::Command::new(std::env::current_exe().unwrap())
-        .args(["golden_tests::fuzz_replay_child", "--exact", "--nocapture", "--test-threads=1"])
+        .args([
+            "golden_tests::fuzz_replay_child",
+            "--exact",
+            "--nocapture",
+            "--test-threads=1",
+        ])
         .env("MOSAIC_FUZZ_REPLAY", "1")
         .env("MOSAIC_TEST_NO_SUMS", "1")
         .output()
         .unwrap();
-    assert!(out.status.success(), "a fuzz regression failed:\n{}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "a fuzz regression failed:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
 }
 
 fn regressions(target: &str) -> Vec<PathBuf> {
-    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("fuzz/regressions").join(target);
-    let mut v: Vec<PathBuf> = std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().path()).collect();
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("fuzz/regressions")
+        .join(target);
+    let mut v: Vec<PathBuf> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
     v.sort();
     assert!(!v.is_empty(), "no regressions of {target}");
     v
@@ -273,13 +340,38 @@ fn fuzz_replay_child() {
     }
     assert!(crate::util::skip_sums());
     let dir = scratch("replay");
-    let node = |id, lon, lat| Change { kind: 0, id, version: 9, lon, lat, ..Default::default() };
+    let node = |id, lon, lat| Change {
+        kind: 0,
+        id,
+        version: 9,
+        lon,
+        lat,
+        ..Default::default()
+    };
     let diff = vec![
         node(1, 100, 200),
         node(2, -1_000_000, 500_000),
-        Change { kind: 0, id: 3, delete: true, version: 9, ..Default::default() },
-        Change { kind: 1, id: 1, version: 9, refs: vec![1, 2, 1], ..Default::default() },
-        Change { kind: 2, id: 1, version: 9, members: vec![(1, 1, "outer".into()), (0, 7, String::new())], ..Default::default() },
+        Change {
+            kind: 0,
+            id: 3,
+            delete: true,
+            version: 9,
+            ..Default::default()
+        },
+        Change {
+            kind: 1,
+            id: 1,
+            version: 9,
+            refs: vec![1, 2, 1],
+            ..Default::default()
+        },
+        Change {
+            kind: 2,
+            id: 1,
+            version: 9,
+            members: vec![(1, 1, "outer".into()), (0, 7, String::new())],
+            ..Default::default()
+        },
     ];
     for input in regressions("file") {
         eprintln!("file: {}", input.display());
@@ -301,7 +393,11 @@ fn fuzz_replay_child() {
         // overflow checks of the fuzz build, the second input made a
         // commit that wrote a tree node with keys that do not decode.
         if let Some(Ok(())) = &applied {
-            assert!(Store::open(&p, false).is_ok(), "{}: the file does not open after a commit", input.display());
+            assert!(
+                Store::open(&p, false).is_ok(),
+                "{}: the file does not open after a commit",
+                input.display()
+            );
         }
         let name = input.file_name().unwrap().to_string_lossy();
         match &*name {
@@ -336,7 +432,12 @@ fn fuzz_replay_child() {
         let read = |b: &crate::pbf::Block| {
             for g in b.groups() {
                 for n in g.dense_nodes() {
-                    let _ = (n.id(), n.decimicro_lon(), n.decimicro_lat(), n.tags().count());
+                    let _ = (
+                        n.id(),
+                        n.decimicro_lon(),
+                        n.decimicro_lat(),
+                        n.tags().count(),
+                    );
                 }
                 for w in g.ways() {
                     let _ = (w.id(), w.refs().count(), w.tags().count());
@@ -353,12 +454,18 @@ fn fuzz_replay_child() {
         // One blob at a time, so that an error in one does not hide the
         // others.
         let errors: Vec<String> = (0..idx.blobs.len())
-            .filter_map(|i| idx.unordered(i..i + 1, read).err().map(|e| format!("{e:#}")))
+            .filter_map(|i| {
+                idx.unordered(i..i + 1, read)
+                    .err()
+                    .map(|e| format!("{e:#}"))
+            })
             .collect();
         // The input makes `osmpbf` panic only with overflow checks, as in
         // the fuzz build and in a debug build (`cargo test` without
         // `--release`); the guard turns that panic into an error.
-        if cfg!(debug_assertions) && &*input.file_name().unwrap().to_string_lossy() == "unknown-member-type" {
+        if cfg!(debug_assertions)
+            && &*input.file_name().unwrap().to_string_lossy() == "unknown-member-type"
+        {
             assert!(errors.iter().any(|e| e.contains("damaged")), "{errors:?}");
         }
         std::fs::remove_file(&p).ok();
@@ -397,7 +504,9 @@ fn seal_zlib(pbf: &[u8]) -> Vec<u8> {
                 }
                 2 => {
                     let Some(n) = varint(b, &mut at) else { break };
-                    let Some(end) = at.checked_add(n as usize).filter(|&e| e <= b.len()) else { break };
+                    let Some(end) = at.checked_add(n as usize).filter(|&e| e <= b.len()) else {
+                        break;
+                    };
                     v.push((tag >> 3, at, end));
                     at = end;
                 }
@@ -411,11 +520,15 @@ fn seal_zlib(pbf: &[u8]) -> Vec<u8> {
     while at + 4 <= out.len() {
         let hlen = u32::from_be_bytes(out[at..at + 4].try_into().unwrap()) as usize;
         let h = at + 4;
-        let Some(header) = out.get(h..h + hlen) else { break };
+        let Some(header) = out.get(h..h + hlen) else {
+            break;
+        };
         // BlobHeader field 3: the size of the blob.
         let (mut i, mut size) = (0, None);
         while i < header.len() {
-            let Some(tag) = varint(header, &mut i) else { break };
+            let Some(tag) = varint(header, &mut i) else {
+                break;
+            };
             match tag & 7 {
                 0 => {
                     let v = varint(header, &mut i);

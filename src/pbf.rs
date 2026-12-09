@@ -15,11 +15,11 @@ use rayon::prelude::*;
 use std::cell::{Cell, RefCell};
 use std::fs::File;
 use std::io::Cursor;
-use std::panic::AssertUnwindSafe;
-use std::sync::Once;
 use std::ops::{Deref, Range};
 use std::os::unix::fs::FileExt;
+use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
+use std::sync::Once;
 
 /// Largest blob header and blob, as the PBF format sets them.
 const MAX_HEADER: u64 = 64 << 10;
@@ -145,9 +145,13 @@ struct BlobAt {
 fn blob_header(file: &File, off: u64, end: u64, first: bool) -> Result<BlobAt> {
     let mut b = [0u8; 4];
     if off + 4 > end {
-        bail!("truncated: {} bytes after the last blob, too few for a blob header", end - off);
+        bail!(
+            "truncated: {} bytes after the last blob, too few for a blob header",
+            end - off
+        );
     }
-    file.read_exact_at(&mut b, off).context("read blob header")?;
+    file.read_exact_at(&mut b, off)
+        .context("read blob header")?;
     let n = u32::from_be_bytes(b) as u64;
     if n == 0 || n > MAX_HEADER {
         if first {
@@ -156,10 +160,14 @@ fn blob_header(file: &File, off: u64, end: u64, first: bool) -> Result<BlobAt> {
         bail!("damaged: a blob header of {n} bytes");
     }
     if off + 4 + n > end {
-        bail!("truncated: the blob header needs {n} bytes, the file ends {} bytes later", end - off - 4);
+        bail!(
+            "truncated: the blob header needs {n} bytes, the file ends {} bytes later",
+            end - off - 4
+        );
     }
     let mut h = vec![0u8; n as usize];
-    file.read_exact_at(&mut h, off + 4).context("read blob header")?;
+    file.read_exact_at(&mut h, off + 4)
+        .context("read blob header")?;
     let (mut kind, mut len) = (None, None);
     let mut f = Fields::new(&h);
     let parsed = (|| -> Result<()> {
@@ -199,7 +207,8 @@ fn blob_header(file: &File, off: u64, end: u64, first: bool) -> Result<BlobAt> {
 /// where the decompressed bytes are in it.
 fn decompress(file: &File, at: &BlobAt) -> Result<(Vec<u8>, Range<usize>)> {
     let mut blob = vec![0u8; at.len as usize];
-    file.read_exact_at(&mut blob, at.body).context("read blob")?;
+    file.read_exact_at(&mut blob, at.body)
+        .context("read blob")?;
     let (mut data, mut size, mut method) = (None, None, "");
     let mut f = Fields::new(&blob);
     while let Some((no, v)) = f.next().context("damaged blob")? {
@@ -257,8 +266,10 @@ fn decompress(file: &File, at: &BlobAt) -> Result<(Vec<u8>, Range<usize>)> {
             .map_err(|e| anyhow::anyhow!("damaged: lz4 data: {e}"))?,
         "zstd" => zstd::bulk::decompress_to_buffer(data, out)
             .map_err(|e| anyhow::anyhow!("damaged: zstd data: {e}"))?,
-        _ => bail!("the blob is compressed with {method}, which this reader does not support; \
-                    recompress the file with osmium cat -f pbf,pbf_compression=zlib"),
+        _ => bail!(
+            "the blob is compressed with {method}, which this reader does not support; \
+                    recompress the file with osmium cat -f pbf,pbf_compression=zlib"
+        ),
     };
     if got as u64 != size {
         bail!("damaged: the blob holds {got} bytes, its raw size says {size}");
@@ -328,7 +339,10 @@ impl PbfIndex {
         let file = File::open(path).with_context(|| format!("open {}", path.display()))?;
         let end = file.metadata().context("file size")?.len();
         if end == 0 {
-            bail!("{} is empty: not a PBF file (no OSMHeader blob)", path.display());
+            bail!(
+                "{} is empty: not a PBF file (no OSMHeader blob)",
+                path.display()
+            );
         }
         let mut blobs = Vec::new();
         let mut header = None;
@@ -368,7 +382,10 @@ impl PbfIndex {
                          Mosaic holds one version of each element",
                         path.display()
                     ),
-                    _ => bail!("{} requires the PBF feature {f:?}, which is not supported", path.display()),
+                    _ => bail!(
+                        "{} requires the PBF feature {f:?}, which is not supported",
+                        path.display()
+                    ),
                 }
             }
             idx.repl_seq = h.osmosis_replication_sequence_number().unwrap_or(0);
@@ -411,7 +428,9 @@ impl PbfIndex {
     fn header(&self, off: u64) -> Result<osmpbf::HeaderBlock> {
         let at = blob_header(&self.file, off, self.len, false)?;
         let (buf, _) = decompress(&self.file, &at)?;
-        parse(&buf)?.to_headerblock().context("damaged header block")
+        parse(&buf)?
+            .to_headerblock()
+            .context("damaged header block")
     }
 
     /// The data block of the blob at `off`.
@@ -419,7 +438,8 @@ impl PbfIndex {
         let at = (|| -> Result<Block> {
             let at = blob_header(&self.file, off, self.len, false)?;
             let (buf, raw) = decompress(&self.file, &at)?;
-            let block = guarded(|| Ok(parse(&buf)?.to_primitiveblock()?)).context("damaged block")?;
+            let block =
+                guarded(|| Ok(parse(&buf)?.to_primitiveblock()?)).context("damaged block")?;
             Ok(Block { block, buf, raw })
         })();
         at.with_context(|| format!("{}: blob at byte {off}", self.path.display()))
@@ -550,7 +570,10 @@ fn kinds(b: &PrimitiveBlock) -> (bool, bool, bool) {
 pub type Key = (u8, i64);
 
 pub fn type_name(ty: u8) -> &'static str {
-    ["node", "way", "relation"].get(ty as usize).copied().unwrap_or("element")
+    ["node", "way", "relation"]
+        .get(ty as usize)
+        .copied()
+        .unwrap_or("element")
 }
 
 /// Why an ID cannot be stored, if it cannot.
@@ -658,9 +681,13 @@ impl Order {
 /// string that is not UTF-8, is damage.
 pub fn string<K: TryInto<usize> + Copy + std::fmt::Display>(st: &[Vec<u8>], i: K) -> Result<&str> {
     let Some(s) = i.try_into().ok().and_then(|k| st.get(k)) else {
-        bail!("damaged: string {i} is outside the string table of {} strings", st.len());
+        bail!(
+            "damaged: string {i} is outside the string table of {} strings",
+            st.len()
+        );
     };
-    std::str::from_utf8(s).map_err(|_| anyhow::anyhow!("damaged: string {i} of the string table is not UTF-8"))
+    std::str::from_utf8(s)
+        .map_err(|_| anyhow::anyhow!("damaged: string {i} of the string table is not UTF-8"))
 }
 
 /// The tags of an element, from the string table indexes `raw` gives.
@@ -679,7 +706,11 @@ pub fn tags<'a, I, K>(st: &'a [Vec<u8>], raw: I) -> Tags<'a, I>
 where
     I: ExactSizeIterator<Item = (K, K)>,
 {
-    Tags { st, left: raw.len(), raw }
+    Tags {
+        st,
+        left: raw.len(),
+        raw,
+    }
 }
 
 impl<'a, I, K> Iterator for Tags<'a, I>
@@ -695,7 +726,9 @@ where
                 return None;
             }
             self.left = 0;
-            return Some(Err(anyhow::anyhow!("damaged: an element has more tag keys than values")));
+            return Some(Err(anyhow::anyhow!(
+                "damaged: an element has more tag keys than values"
+            )));
         };
         self.left = self.left.saturating_sub(1);
         Some(string(self.st, k).and_then(|k| Ok((k, string(self.st, v)?))))
@@ -745,7 +778,11 @@ impl<'a> Info<'a> {
 
     /// Whether the element has any metadata.
     pub fn any(&self) -> bool {
-        self.version != 0 || self.milli != 0 || self.changeset != 0 || self.uid != 0 || !self.user.is_empty()
+        self.version != 0
+            || self.milli != 0
+            || self.changeset != 0
+            || self.uid != 0
+            || !self.user.is_empty()
     }
 }
 
@@ -831,7 +868,9 @@ impl<'a> DenseMeta<'a> {
                     if group == self.group {
                         let mut gf = Fields::new(g);
                         while let Some((no, v)) = gf.next()? {
-                            let (2, Val::Bytes(d)) = (no, v) else { continue };
+                            let (2, Val::Bytes(d)) = (no, v) else {
+                                continue;
+                            };
                             let mut df = Fields::new(d);
                             while let Some((no, v)) = df.next()? {
                                 match (no, v) {
@@ -857,7 +896,11 @@ impl<'a> DenseMeta<'a> {
         c.n = ids.len();
         for (i, col) in cols.iter().enumerate() {
             if !col.is_empty() && col.len() != c.n {
-                bail!("damaged: a dense node metadata column of {} values for {} nodes", col.len(), c.n);
+                bail!(
+                    "damaged: a dense node metadata column of {} values for {} nodes",
+                    col.len(),
+                    c.n
+                );
             }
             if i == 0 || i == 5 {
                 continue;
@@ -872,7 +915,12 @@ impl<'a> DenseMeta<'a> {
                 })
                 .collect();
             match i {
-                1 => c.milli = out.into_iter().map(|t| t.wrapping_mul(granularity)).collect(),
+                1 => {
+                    c.milli = out
+                        .into_iter()
+                        .map(|t| t.wrapping_mul(granularity))
+                        .collect()
+                }
                 2 => c.changeset = out,
                 3 => c.uid = out,
                 _ => c.user = out,
@@ -980,7 +1028,10 @@ pub mod testpbf {
             r.extend(packed(2, [2]));
             r.extend(packed(3, [3]));
             r.extend(packed(8, members.iter().map(|_| 0)));
-            r.extend(packed(9, deltas(&members.iter().map(|m| m.1).collect::<Vec<_>>())));
+            r.extend(packed(
+                9,
+                deltas(&members.iter().map(|m| m.1).collect::<Vec<_>>()),
+            ));
             r.extend(packed(10, members.iter().map(|m| m.0 as u64)));
             g.extend(field(4, &r));
         }
@@ -1125,22 +1176,60 @@ mod tests {
     fn dense_nodes_with_some_metadata() {
         let cases: Vec<(Vec<(u64, Vec<i64>)>, [i32; 3], [i64; 3], &str)> = vec![
             (vec![(1, vec![4, 5, 6])], [4, 5, 6], [0; 3], ""),
-            (vec![(1, vec![4, 5, 6]), (5, vec![1, 1, 1])], [4, 5, 6], [0; 3], "u"),
-            (vec![(2, vec![1000, 2000, 3000])], [0; 3], [1000, 2000, 3000], ""),
-            (vec![(1, vec![4, 5, 6]), (2, vec![1000, 2000, 3000])], [4, 5, 6], [1000, 2000, 3000], ""),
+            (
+                vec![(1, vec![4, 5, 6]), (5, vec![1, 1, 1])],
+                [4, 5, 6],
+                [0; 3],
+                "u",
+            ),
+            (
+                vec![(2, vec![1000, 2000, 3000])],
+                [0; 3],
+                [1000, 2000, 3000],
+                "",
+            ),
+            (
+                vec![(1, vec![4, 5, 6]), (2, vec![1000, 2000, 3000])],
+                [4, 5, 6],
+                [1000, 2000, 3000],
+                "",
+            ),
         ];
         for (i, (info, versions, ts, user)) in cases.into_iter().enumerate() {
             let p = write(&dir("meta"), "some-meta.pbf", &plain(&[three(&info)]));
             let got = nodes(&p);
-            assert_eq!(got.iter().map(|g| g.0).collect::<Vec<_>>(), [1, 2, 3], "{i}");
-            assert_eq!(got.iter().map(|g| g.1.version).collect::<Vec<_>>(), versions, "{i}");
-            assert_eq!(got.iter().map(|g| g.1.milli / 1000).collect::<Vec<_>>(), ts, "{i}");
+            assert_eq!(
+                got.iter().map(|g| g.0).collect::<Vec<_>>(),
+                [1, 2, 3],
+                "{i}"
+            );
+            assert_eq!(
+                got.iter().map(|g| g.1.version).collect::<Vec<_>>(),
+                versions,
+                "{i}"
+            );
+            assert_eq!(
+                got.iter().map(|g| g.1.milli / 1000).collect::<Vec<_>>(),
+                ts,
+                "{i}"
+            );
             assert!(got.iter().all(|g| g.2 == user && g.1.visible), "{i}");
         }
         // Complete metadata comes from `osmpbf` and reads the same.
-        let all = vec![(1, vec![4, 5, 6]), (2, vec![1, 2, 3]), (3, vec![7, 8, 9]), (4, vec![1, 1, 2]), (5, vec![1, 1, 1])];
+        let all = vec![
+            (1, vec![4, 5, 6]),
+            (2, vec![1, 2, 3]),
+            (3, vec![7, 8, 9]),
+            (4, vec![1, 1, 2]),
+            (5, vec![1, 1, 1]),
+        ];
         let got = nodes(&write(&dir("meta"), "all-meta.pbf", &plain(&[three(&all)])));
-        assert_eq!(got.iter().map(|g| (g.1.version, g.1.changeset, g.1.uid)).collect::<Vec<_>>(), [(4, 7, 1), (5, 8, 1), (6, 9, 2)]);
+        assert_eq!(
+            got.iter()
+                .map(|g| (g.1.version, g.1.changeset, g.1.uid))
+                .collect::<Vec<_>>(),
+            [(4, 7, 1), (5, 8, 1), (6, 9, 2)]
+        );
         std::fs::remove_dir_all(dir("meta")).ok();
     }
 
@@ -1148,9 +1237,17 @@ mod tests {
     #[test]
     fn zstd_and_lz4_blobs() {
         let b = three(&[(1, vec![4, 5, 6])]);
-        let want = nodes(&write(&dir("zstd"), "raw.pbf", &plain(std::slice::from_ref(&b))));
+        let want = nodes(&write(
+            &dir("zstd"),
+            "raw.pbf",
+            &plain(std::slice::from_ref(&b)),
+        ));
         for (name, f) in [("zstd", zstd as fn(&[u8]) -> Vec<u8>), ("lz4", lz4)] {
-            let p = write(&dir("zstd"), name, &file(&[("OSMHeader", f(&header())), ("OSMData", f(&b))]));
+            let p = write(
+                &dir("zstd"),
+                name,
+                &file(&[("OSMHeader", f(&header())), ("OSMData", f(&b))]),
+            );
             assert_eq!(nodes(&p), want, "{name}");
         }
         std::fs::remove_dir_all(dir("zstd")).ok();
@@ -1164,7 +1261,10 @@ mod tests {
             }
             Ok(())
         });
-        format!("{:#}", r.err().unwrap_or_else(|| panic!("{name}: no error")))
+        format!(
+            "{:#}",
+            r.err().unwrap_or_else(|| panic!("{name}: no error"))
+        )
     }
 
     /// Files that are not PBF, are cut short, or use what this reader does
@@ -1175,7 +1275,9 @@ mod tests {
         let good = file(&[("OSMHeader", raw(&header())), ("OSMData", zstd(&block))]);
         assert!(open_err("empty", b"").contains("empty"));
         assert!(open_err("text", b"hello, this is text\n").contains("not a PBF file"));
-        assert!(open_err("data-first", &file(&[("OSMData", raw(&block))])).contains("not OSMHeader"));
+        assert!(
+            open_err("data-first", &file(&[("OSMData", raw(&block))])).contains("not OSMHeader")
+        );
         for cut in [2, 10, good.len() / 2, good.len() - 1] {
             let e = open_err("cut", &good[..cut]);
             assert!(e.contains("truncated"), "{cut}: {e}");
@@ -1184,11 +1286,16 @@ mod tests {
         crate::varint::put_u(&mut lzma, 2 << 3);
         crate::varint::put_u(&mut lzma, 10);
         lzma.extend(field(4, b"xxxx"));
-        let e = open_err("lzma", &file(&[("OSMHeader", raw(&header())), ("OSMData", lzma)]));
+        let e = open_err(
+            "lzma",
+            &file(&[("OSMHeader", raw(&header())), ("OSMData", lzma)]),
+        );
         assert!(e.contains("lzma") && e.contains("blob at byte"), "{e}");
         let mut history = header();
         history.extend(field(4, b"HistoricalInformation"));
-        assert!(open_err("history", &file(&[("OSMHeader", raw(&history))])).contains("history file"));
+        assert!(
+            open_err("history", &file(&[("OSMHeader", raw(&history))])).contains("history file")
+        );
         let mut bad = good.clone();
         let n = bad.len();
         bad[n - 5] ^= 0xff;
@@ -1200,13 +1307,27 @@ mod tests {
     /// as a bug. Before, every panic under `guarded` blamed the input.
     #[test]
     fn panics_name_their_cause() {
-        let e = format!("{:#}", guarded(|| -> Result<()> { panic!("boom") }).unwrap_err());
-        assert!(e.contains("internal error") && e.contains("boom") && !e.contains("damaged"), "{e}");
-        assert!(in_reader("/home/u/.cargo/registry/src/index.crates.io-1/osmpbf-0.3.8/src/elements.rs"));
-        assert!(in_reader("/home/u/.cargo/registry/src/index.crates.io-1/protobuf-3.7.2/src/enums.rs"));
+        let e = format!(
+            "{:#}",
+            guarded(|| -> Result<()> { panic!("boom") }).unwrap_err()
+        );
+        assert!(
+            e.contains("internal error") && e.contains("boom") && !e.contains("damaged"),
+            "{e}"
+        );
+        assert!(in_reader(
+            "/home/u/.cargo/registry/src/index.crates.io-1/osmpbf-0.3.8/src/elements.rs"
+        ));
+        assert!(in_reader(
+            "/home/u/.cargo/registry/src/index.crates.io-1/protobuf-3.7.2/src/enums.rs"
+        ));
         assert!(!in_reader("src/build.rs"));
         // A member type out of range makes `osmpbf` panic.
-        let p = write(&dir("panic"), "type.pbf", &plain(&[relations(&[(1, vec![(7, 1)])])]));
+        let p = write(
+            &dir("panic"),
+            "type.pbf",
+            &plain(&[relations(&[(1, vec![(7, 1)])])]),
+        );
         let idx = PbfIndex::open(&p).unwrap();
         let e = idx.unordered(0..idx.blobs.len(), |b| {
             for g in b.groups() {
@@ -1227,11 +1348,19 @@ mod tests {
     /// or a string that is not UTF-8 is an error.
     #[test]
     fn strict_tags() {
-        let st: Vec<Vec<u8>> = [&b""[..], b"a", b"b", b"c", b"\xff\xfe"].iter().map(|s| s.to_vec()).collect();
+        let st: Vec<Vec<u8>> = [&b""[..], b"a", b"b", b"c", b"\xff\xfe"]
+            .iter()
+            .map(|s| s.to_vec())
+            .collect();
         let read = |pairs: &[(u32, u32)]| -> Result<Vec<(String, String)>> {
-            tags(&st, pairs.iter().copied()).map(|t| t.map(|(k, v)| (k.to_string(), v.to_string()))).collect()
+            tags(&st, pairs.iter().copied())
+                .map(|t| t.map(|(k, v)| (k.to_string(), v.to_string())))
+                .collect()
         };
-        assert_eq!(read(&[(1, 3), (2, 3)]).unwrap(), [("a".into(), "c".into()), ("b".into(), "c".into())]);
+        assert_eq!(
+            read(&[(1, 3), (2, 3)]).unwrap(),
+            [("a".into(), "c".into()), ("b".into(), "c".into())]
+        );
         let err = |pairs: &[(u32, u32)]| format!("{:#}", read(pairs).unwrap_err());
         assert!(err(&[(1, 3), (4, 3), (2, 3)]).contains("not UTF-8"));
         assert!(err(&[(1, 3), (99, 3)]).contains("outside the string table"));
@@ -1246,9 +1375,18 @@ mod tests {
         use crate::util::fuzz::{mutate, no_panic, Rng};
         let good = file(&[
             ("OSMHeader", raw(&header())),
-            ("OSMData", raw(&three(&[(1, vec![4, 5, 6]), (5, vec![1, 1, 1])]))),
-            ("OSMData", raw(&ways(&[(1, vec![1, 2, 3]), (2, vec![3, 2])]))),
-            ("OSMData", zstd(&relations(&[(1, vec![(0, 1), (1, 2), (2, 1)])]))),
+            (
+                "OSMData",
+                raw(&three(&[(1, vec![4, 5, 6]), (5, vec![1, 1, 1])])),
+            ),
+            (
+                "OSMData",
+                raw(&ways(&[(1, vec![1, 2, 3]), (2, vec![3, 2])])),
+            ),
+            (
+                "OSMData",
+                zstd(&relations(&[(1, vec![(0, 1), (1, 2), (2, 1)])])),
+            ),
         ]);
         let mut rng = Rng(0x5eed_5eed);
         for i in 0..3000 {

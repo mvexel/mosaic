@@ -535,7 +535,11 @@ pub fn digest_pbf(path: &Path, list: bool) -> Result<(Digest, Vec<(u8, i64, u128
                     (i.milli_timestamp().unwrap_or(0) / 1000) as u32,
                     i.changeset().unwrap_or(0) as u32,
                     i.uid().unwrap_or(0) as u32,
-                    i.user().transpose().context("user name")?.unwrap_or("").as_bytes(),
+                    i.user()
+                        .transpose()
+                        .context("user name")?
+                        .unwrap_or("")
+                        .as_bytes(),
                 );
                 let t = crate::pbf::tags(block.raw_stringtable(), n.raw_tags())
                     .collect::<Result<Vec<_>>>()
@@ -558,7 +562,11 @@ pub fn digest_pbf(path: &Path, list: bool) -> Result<(Digest, Vec<(u8, i64, u128
                     (i.milli_timestamp().unwrap_or(0) / 1000) as u32,
                     i.changeset().unwrap_or(0) as u32,
                     i.uid().unwrap_or(0) as u32,
-                    i.user().transpose().context("user name")?.unwrap_or("").as_bytes(),
+                    i.user()
+                        .transpose()
+                        .context("user name")?
+                        .unwrap_or("")
+                        .as_bytes(),
                 );
                 let t = crate::pbf::tags(block.raw_stringtable(), w.raw_tags())
                     .collect::<Result<Vec<_>>>()
@@ -596,7 +604,11 @@ pub fn digest_pbf(path: &Path, list: bool) -> Result<(Digest, Vec<(u8, i64, u128
                     (i.milli_timestamp().unwrap_or(0) / 1000) as u32,
                     i.changeset().unwrap_or(0) as u32,
                     i.uid().unwrap_or(0) as u32,
-                    i.user().transpose().context("user name")?.unwrap_or("").as_bytes(),
+                    i.user()
+                        .transpose()
+                        .context("user name")?
+                        .unwrap_or("")
+                        .as_bytes(),
                 );
                 let t = crate::pbf::tags(block.raw_stringtable(), r.raw_tags())
                     .collect::<Result<Vec<_>>>()

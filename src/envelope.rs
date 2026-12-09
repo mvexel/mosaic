@@ -77,7 +77,9 @@ pub fn inflate_to(
     }
     if raw_len <= src.len().saturating_mul(EAGER_RATIO).max(EAGER_MIN) {
         out.resize(raw_len, 0);
-        let n = d.decompress_to_buffer(src, &mut out[..]).context("zstd decompress")?;
+        let n = d
+            .decompress_to_buffer(src, &mut out[..])
+            .context("zstd decompress")?;
         if n != raw_len {
             bail!("inflated to {n} bytes, not {raw_len}");
         }
@@ -161,11 +163,7 @@ pub fn unwrap_max(kind: u8, b: &[u8], max: usize) -> Result<Cow<'_, [u8]>> {
         bail!("{name}: truncated");
     }
     if b[0] != kind {
-        bail!(
-            "{name}: extent holds a {} (kind {})",
-            kind_name(b[0]),
-            b[0]
-        );
+        bail!("{name}: extent holds a {} (kind {})", kind_name(b[0]), b[0]);
     }
     let flags = b[1];
     if flags & !F_ZSTD != 0 {
@@ -214,7 +212,12 @@ mod tests {
 
     #[test]
     fn roundtrip_stored_and_compressed() {
-        for raw in [vec![], vec![7u8; 10], vec![3u8; 10_000], (0..5000u32).map(|i| (i * 7919) as u8).collect()] {
+        for raw in [
+            vec![],
+            vec![7u8; 10],
+            vec![3u8; 10_000],
+            (0..5000u32).map(|i| (i * 7919) as u8).collect(),
+        ] {
             let b = wrap(K_FREE, &raw);
             assert!(b.len() <= bound(raw.len()));
             assert_eq!(unwrap(K_FREE, &b).unwrap().as_ref(), &raw[..]);
@@ -246,7 +249,10 @@ mod tests {
         let h = xxh3_64(&big);
         big.extend_from_slice(&h.to_le_bytes());
         let err = format!("{:#}", unwrap(K_FREE, &big).unwrap_err());
-        assert!(err.contains("cannot inflate") || err.contains("holds"), "{err}");
+        assert!(
+            err.contains("cannot inflate") || err.contains("holds"),
+            "{err}"
+        );
         let err = format!("{:#}", unwrap_max(K_FREE, &big, 64 << 10).unwrap_err());
         assert!(err.contains("more than 65536"), "{err}");
 
@@ -255,11 +261,14 @@ mod tests {
         let mut rng = crate::util::fuzz::Rng(3);
         let noise: Vec<u8> = (0..50_000).map(|_| rng.next() as u8).collect();
         let mut c = zstd::bulk::Compressor::new(1).unwrap();
-        c.set_parameter(zstd::stream::raw::CParameter::ContentSizeFlag(false)).unwrap();
+        c.set_parameter(zstd::stream::raw::CParameter::ContentSizeFlag(false))
+            .unwrap();
         let packed = c.compress(&noise).unwrap();
         let mut d = zstd::bulk::Decompressor::new().unwrap();
         let mut out = Vec::new();
-        let err = inflate_to(&mut d, &packed, 1 << 30, &mut out).unwrap_err().to_string();
+        let err = inflate_to(&mut d, &packed, 1 << 30, &mut out)
+            .unwrap_err()
+            .to_string();
         assert!(err.contains("inflated to 50000"), "{err}");
         assert!(out.capacity() < 1 << 20);
         inflate_to(&mut d, &packed, noise.len(), &mut out).unwrap();
@@ -278,7 +287,10 @@ mod tests {
         for i in 0..b.len() {
             let mut bad = b.clone();
             bad[i] ^= 0x10;
-            assert!(unwrap(K_DIR_NODE, &bad).is_err(), "flip at {i} went unnoticed");
+            assert!(
+                unwrap(K_DIR_NODE, &bad).is_err(),
+                "flip at {i} went unnoticed"
+            );
             assert!(unwrap(K_DIR_NODE, &b[..i]).is_err());
         }
     }

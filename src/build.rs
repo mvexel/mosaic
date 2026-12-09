@@ -9,14 +9,14 @@
 
 use crate::batch::{Batch, Meta, MEMBER_NODE, MEMBER_REL, MEMBER_WAY};
 use crate::block::{Encoder, NFRAMES};
+use crate::envelope::{K_IDMAP_NODE, K_REFS_NODE};
 use crate::nodeidx::{IdSet, NodeIndex, NodeIndexWriter, WayGeoms};
 use crate::pbf::{id_problem, tags, Block, DenseMeta, Info, Order, PbfIndex, Span};
 use crate::rings;
 use crate::spill::{Spill, Worker, Workers};
-use crate::envelope::{K_IDMAP_NODE, K_REFS_NODE};
 use crate::store::{ref_key, IdMapBuilder, Page, Store, NODE, PAGE_BITS, REL, WAY};
-use crate::tree::BulkLoader;
 use crate::tile::{BBox, Tile, NO_COORD, ZMAX};
+use crate::tree::BulkLoader;
 use crate::util::{mib, peak_rss_mib, Phases};
 use anyhow::{bail, Context, Result};
 use osmpbf::RelMemberType;
@@ -738,16 +738,27 @@ fn check_output(input: &Path, output: &Path) -> Result<()> {
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or(Path::new("."));
         if !dir.is_dir() {
-            bail!("{}: the directory {} does not exist", output.display(), dir.display());
+            bail!(
+                "{}: the directory {} does not exist",
+                output.display(),
+                dir.display()
+            );
         }
         if !writable_dir(dir) {
-            bail!("{}: the directory {} cannot be written", output.display(), dir.display());
+            bail!(
+                "{}: the directory {} cannot be written",
+                output.display(),
+                dir.display()
+            );
         }
         return Ok(());
     };
     let inp = std::fs::metadata(input).with_context(|| format!("open {}", input.display()))?;
     if out.dev() == inp.dev() && out.ino() == inp.ino() {
-        bail!("the output {} is the input; not replacing it", output.display());
+        bail!(
+            "the output {} is the input; not replacing it",
+            output.display()
+        );
     }
     if !out.is_file() {
         bail!("{} exists and is not a regular file", output.display());
@@ -762,7 +773,9 @@ fn check_output(input: &Path, output: &Path) -> Result<()> {
     // and writes the superblock last, so an interrupted one leaves zeros
     // where the superblocks go, and the lock file it made names the file.
     let mut head = vec![0u8; 2 * SB_SIZE as usize];
-    let n = f.read_at(&mut head, 0).with_context(|| format!("read {}", output.display()))?;
+    let n = f
+        .read_at(&mut head, 0)
+        .with_context(|| format!("read {}", output.display()))?;
     let head = &head[..n];
     let at = |off: usize| head.get(off..off + MAGIC.len());
     let mosaic = at(0) == Some(&MAGIC[..])
@@ -777,7 +790,10 @@ fn check_output(input: &Path, output: &Path) -> Result<()> {
     }
     let w = crate::lock::Writer::acquire(output, &f)?;
     if let Some(g) = w.oldest_reader()? {
-        bail!("{} is being read (generation {g}); not replacing it", output.display());
+        bail!(
+            "{} is being read (generation {g}); not replacing it",
+            output.display()
+        );
     }
     Ok(())
 }
@@ -1110,9 +1126,13 @@ impl BuildReport {
             );
         }
         for (ty, name) in ["node", "way", "relation"].iter().enumerate() {
-            println!("{name} ID map: {} runs ({} by home tile), {:.1} MiB ({:.3} bytes per element)",
-                self.idmap_runs[ty], self.idmap_home_runs[ty], mib(self.idmap_bytes[ty]),
-                self.idmap_bytes[ty] as f64 / self.counts[ty].max(1) as f64);
+            println!(
+                "{name} ID map: {} runs ({} by home tile), {:.1} MiB ({:.3} bytes per element)",
+                self.idmap_runs[ty],
+                self.idmap_home_runs[ty],
+                mib(self.idmap_bytes[ty]),
+                self.idmap_bytes[ty] as f64 / self.counts[ty].max(1) as f64
+            );
         }
         println!(
             "temporary: node coordinates {:.1} MiB mapped and node IDs {:.1} MiB in memory, spill {:.1} MiB in {} partitions, the largest {:.1} MiB",
@@ -1188,7 +1208,10 @@ mod tests {
     }
 
     fn nodes(ids: &[i64]) -> Vec<u8> {
-        let n: Vec<(i64, i32, i32)> = ids.iter().map(|&i| (i, 10 + (i & 0xffff) as i32, 20)).collect();
+        let n: Vec<(i64, i32, i32)> = ids
+            .iter()
+            .map(|&i| (i, 10 + (i & 0xffff) as i32, 20))
+            .collect();
         dense(&n, &[(1, vec![1; ids.len()])])
     }
 
@@ -1203,38 +1226,156 @@ mod tests {
         let big = 1i64 << 62;
         let cases: Vec<(&str, Vec<Vec<u8>>, &str)> = vec![
             ("dup-node", vec![nodes(&[1, 2, 2])], "node 2 twice"),
-            ("dup-node-blocks", vec![nodes(&[1, 2]), nodes(&[2, 3])], "node 2 twice"),
+            (
+                "dup-node-blocks",
+                vec![nodes(&[1, 2]), nodes(&[2, 3])],
+                "node 2 twice",
+            ),
             ("unsorted-nodes", vec![nodes(&[1, 3, 2])], "not sorted"),
-            ("unsorted-node-blocks", vec![nodes(&[5, 6]), nodes(&[1, 2])], "not sorted"),
-            ("dup-way", vec![nodes(&[1]), ways(&[(3, vec![1]), (3, vec![1])])], "way 3 twice"),
-            ("dup-way-blocks", vec![nodes(&[1]), ways(&[(3, vec![1])]), ways(&[(3, vec![1])])], "way 3 twice"),
-            ("unsorted-ways", vec![nodes(&[1]), ways(&[(5, vec![1]), (3, vec![1])])], "not sorted"),
-            ("unsorted-way-blocks", vec![nodes(&[1]), ways(&[(5, vec![1])]), ways(&[(3, vec![1])])], "not sorted"),
-            ("dup-rel", vec![relations(&[(3, vec![(0, 1)]), (3, vec![(0, 1)])])], "relation 3 twice"),
-            ("unsorted-rel-blocks", vec![relations(&[(5, vec![(0, 1)])]), relations(&[(3, vec![(0, 1)])])], "not sorted"),
-            ("ways-first", vec![ways(&[(3, vec![1])]), nodes(&[1])], "not sorted"),
-            ("rels-first", vec![relations(&[(3, vec![(0, 1)])]), nodes(&[1]), ways(&[(3, vec![1])])], "not sorted"),
-            ("rel-between", vec![nodes(&[1]), relations(&[(3, vec![(0, 1)])]), ways(&[(3, vec![1])])], "not sorted"),
+            (
+                "unsorted-node-blocks",
+                vec![nodes(&[5, 6]), nodes(&[1, 2])],
+                "not sorted",
+            ),
+            (
+                "dup-way",
+                vec![nodes(&[1]), ways(&[(3, vec![1]), (3, vec![1])])],
+                "way 3 twice",
+            ),
+            (
+                "dup-way-blocks",
+                vec![nodes(&[1]), ways(&[(3, vec![1])]), ways(&[(3, vec![1])])],
+                "way 3 twice",
+            ),
+            (
+                "unsorted-ways",
+                vec![nodes(&[1]), ways(&[(5, vec![1]), (3, vec![1])])],
+                "not sorted",
+            ),
+            (
+                "unsorted-way-blocks",
+                vec![nodes(&[1]), ways(&[(5, vec![1])]), ways(&[(3, vec![1])])],
+                "not sorted",
+            ),
+            (
+                "dup-rel",
+                vec![relations(&[(3, vec![(0, 1)]), (3, vec![(0, 1)])])],
+                "relation 3 twice",
+            ),
+            (
+                "unsorted-rel-blocks",
+                vec![
+                    relations(&[(5, vec![(0, 1)])]),
+                    relations(&[(3, vec![(0, 1)])]),
+                ],
+                "not sorted",
+            ),
+            (
+                "ways-first",
+                vec![ways(&[(3, vec![1])]), nodes(&[1])],
+                "not sorted",
+            ),
+            (
+                "rels-first",
+                vec![
+                    relations(&[(3, vec![(0, 1)])]),
+                    nodes(&[1]),
+                    ways(&[(3, vec![1])]),
+                ],
+                "not sorted",
+            ),
+            (
+                "rel-between",
+                vec![
+                    nodes(&[1]),
+                    relations(&[(3, vec![(0, 1)])]),
+                    ways(&[(3, vec![1])]),
+                ],
+                "not sorted",
+            ),
             ("negative-node", vec![nodes(&[-1, 1])], "negative IDs"),
-            ("negative-way", vec![nodes(&[1]), ways(&[(-3, vec![1])])], "negative IDs"),
-            ("negative-ref", vec![nodes(&[1]), ways(&[(3, vec![1, -2])])], "negative IDs"),
-            ("negative-member", vec![relations(&[(3, vec![(1, -1)])])], "negative IDs"),
+            (
+                "negative-way",
+                vec![nodes(&[1]), ways(&[(-3, vec![1])])],
+                "negative IDs",
+            ),
+            (
+                "negative-ref",
+                vec![nodes(&[1]), ways(&[(3, vec![1, -2])])],
+                "negative IDs",
+            ),
+            (
+                "negative-member",
+                vec![relations(&[(3, vec![(1, -1)])])],
+                "negative IDs",
+            ),
             ("big-node", vec![nodes(&[1, big])], "2^62"),
-            ("big-way", vec![nodes(&[1]), ways(&[(big, vec![1])])], "2^62"),
-            ("big-ref", vec![nodes(&[1]), ways(&[(3, vec![big])])], "2^62"),
-            ("big-member", vec![relations(&[(3, vec![(1, big + 1)])])], "2^62"),
+            (
+                "big-way",
+                vec![nodes(&[1]), ways(&[(big, vec![1])])],
+                "2^62",
+            ),
+            (
+                "big-ref",
+                vec![nodes(&[1]), ways(&[(3, vec![big])])],
+                "2^62",
+            ),
+            (
+                "big-member",
+                vec![relations(&[(3, vec![(1, big + 1)])])],
+                "2^62",
+            ),
             ("big-rel", vec![relations(&[(big, vec![(0, 1)])])], "2^62"),
-            ("lat", vec![dense(&[(1, 0, 900_000_001)], &[])], "out of range"),
-            ("lon", vec![dense(&[(1, -1_800_000_001, 0)], &[])], "out of range"),
-            ("deleted", vec![dense(&[(1, 0, 0), (2, 0, 0)], &[(1, vec![1, 2]), (6, vec![1, 0])])], "marked deleted"),
-            ("old-time", vec![dense(&[(1, 0, 0)], &[(1, vec![1]), (2, vec![-1000])])], "timestamp -1000 s"),
-            ("late-time", vec![dense(&[(1, 0, 0)], &[(1, vec![1]), (2, vec![1 << 32])])], "2106"),
-            ("changeset", vec![dense(&[(1, 0, 0)], &[(1, vec![1]), (3, vec![1 << 32])])], "changeset 4294967296"),
+            (
+                "lat",
+                vec![dense(&[(1, 0, 900_000_001)], &[])],
+                "out of range",
+            ),
+            (
+                "lon",
+                vec![dense(&[(1, -1_800_000_001, 0)], &[])],
+                "out of range",
+            ),
+            (
+                "deleted",
+                vec![dense(
+                    &[(1, 0, 0), (2, 0, 0)],
+                    &[(1, vec![1, 2]), (6, vec![1, 0])],
+                )],
+                "marked deleted",
+            ),
+            (
+                "old-time",
+                vec![dense(&[(1, 0, 0)], &[(1, vec![1]), (2, vec![-1000])])],
+                "timestamp -1000 s",
+            ),
+            (
+                "late-time",
+                vec![dense(&[(1, 0, 0)], &[(1, vec![1]), (2, vec![1 << 32])])],
+                "2106",
+            ),
+            (
+                "changeset",
+                vec![dense(&[(1, 0, 0)], &[(1, vec![1]), (3, vec![1 << 32])])],
+                "changeset 4294967296",
+            ),
             // A latitude of 429 degrees through the block's lat_offset,
             // which wraps to 0 when narrowed to 32 bits.
-            ("lat-offset", vec![[dense(&[(1, 0, 20)], &[]), int(19, (1 << 32) * 100)].concat()], "out of range"),
-            ("lon-offset", vec![[dense(&[(1, 0, 20)], &[]), int(20, (1 << 32) * 100)].concat()], "out of range"),
-            ("member-type", vec![relations(&[(1, vec![(7, 1)])])], "damaged: the PBF reader failed"),
+            (
+                "lat-offset",
+                vec![[dense(&[(1, 0, 20)], &[]), int(19, (1 << 32) * 100)].concat()],
+                "out of range",
+            ),
+            (
+                "lon-offset",
+                vec![[dense(&[(1, 0, 20)], &[]), int(20, (1 << 32) * 100)].concat()],
+                "out of range",
+            ),
+            (
+                "member-type",
+                vec![relations(&[(1, vec![(7, 1)])])],
+                "damaged: the PBF reader failed",
+            ),
         ];
         for (name, blocks, want) in cases {
             let (out, r) = try_build(&dir, name, &blocks);
@@ -1281,7 +1422,14 @@ mod tests {
         let rep = res.unwrap();
         assert_eq!(rep.counts, [6, 5, 4]);
         let s = check_file(&out, &dir.join("extreme.osm.pbf"));
-        for (ty, id) in [(NODE, max), (NODE, hi + 1), (WAY, hi), (WAY, max), (REL, hi), (REL, max)] {
+        for (ty, id) in [
+            (NODE, max),
+            (NODE, hi + 1),
+            (WAY, hi),
+            (WAY, max),
+            (REL, hi),
+            (REL, max),
+        ] {
             assert!(s.idmap_get(ty, id).unwrap() != Tile::ABSENT, "{ty} {id}");
         }
         std::fs::remove_dir_all(&dir).ok();
@@ -1298,27 +1446,74 @@ mod tests {
         let st: &[&[u8]] = &[b"", b"a", b"b", b"c", b"\xff\xfe"];
         let n = nodes(&[1]);
         let cases: Vec<(&str, Vec<u8>, &str)> = vec![
-            ("way-utf8", block_of(st, tagged_way(1, &[1, 4, 2], &[3, 3, 3])), "not UTF-8"),
-            ("way-key", block_of(st, tagged_way(1, &[1, 99, 2], &[3, 3, 3])), "outside the string table"),
-            ("way-value", block_of(st, tagged_way(1, &[1, 2], &[3, 99])), "outside the string table"),
-            ("way-keys", block_of(st, tagged_way(1, &[1, 2], &[3])), "more tag keys than values"),
-            ("rel-utf8", block_of(st, tagged_relation(1, &[1, 2], &[4, 3])), "not UTF-8"),
-            ("rel-key", block_of(st, tagged_relation(1, &[99], &[3])), "outside the string table"),
-            ("dense-key", block_of(st, tagged_dense(&[1, 3, 99, 3, 0])), "outside the string table"),
-            ("dense-negative", block_of(st, tagged_dense(&[-1, 3, 0])), "outside the string table"),
-            ("dense-utf8", block_of(st, tagged_dense(&[1, 4, 0])), "not UTF-8"),
+            (
+                "way-utf8",
+                block_of(st, tagged_way(1, &[1, 4, 2], &[3, 3, 3])),
+                "not UTF-8",
+            ),
+            (
+                "way-key",
+                block_of(st, tagged_way(1, &[1, 99, 2], &[3, 3, 3])),
+                "outside the string table",
+            ),
+            (
+                "way-value",
+                block_of(st, tagged_way(1, &[1, 2], &[3, 99])),
+                "outside the string table",
+            ),
+            (
+                "way-keys",
+                block_of(st, tagged_way(1, &[1, 2], &[3])),
+                "more tag keys than values",
+            ),
+            (
+                "rel-utf8",
+                block_of(st, tagged_relation(1, &[1, 2], &[4, 3])),
+                "not UTF-8",
+            ),
+            (
+                "rel-key",
+                block_of(st, tagged_relation(1, &[99], &[3])),
+                "outside the string table",
+            ),
+            (
+                "dense-key",
+                block_of(st, tagged_dense(&[1, 3, 99, 3, 0])),
+                "outside the string table",
+            ),
+            (
+                "dense-negative",
+                block_of(st, tagged_dense(&[-1, 3, 0])),
+                "outside the string table",
+            ),
+            (
+                "dense-utf8",
+                block_of(st, tagged_dense(&[1, 4, 0])),
+                "not UTF-8",
+            ),
         ];
         for (name, block, want) in cases {
-            let blocks = if name.starts_with("dense") { vec![block] } else { vec![n.clone(), block] };
+            let blocks = if name.starts_with("dense") {
+                vec![block]
+            } else {
+                vec![n.clone(), block]
+            };
             let (out, r) = try_build(&dir, name, &blocks);
             let e = format!("{:#}", r.err().unwrap_or_else(|| panic!("{name}: built")));
             assert!(e.contains(want), "{name}: {e}");
             assert!(!out.exists(), "{name}: an output was written");
-            let e = format!("{:#}", digest_pbf(&dir.join(format!("{name}.osm.pbf")), false).unwrap_err());
+            let e = format!(
+                "{:#}",
+                digest_pbf(&dir.join(format!("{name}.osm.pbf")), false).unwrap_err()
+            );
             assert!(e.contains(want), "{name}: digest: {e}");
         }
         // The same tags with good strings build, and every tag is kept.
-        let (out, r) = try_build(&dir, "good", &[n, block_of(st, tagged_way(1, &[1, 3, 2], &[3, 3, 3]))]);
+        let (out, r) = try_build(
+            &dir,
+            "good",
+            &[n, block_of(st, tagged_way(1, &[1, 3, 2], &[3, 3, 3]))],
+        );
         r.unwrap();
         let s = check_file(&out, &dir.join("good.osm.pbf"));
         let (d, _) = digest_mosaic(&s, false).unwrap();
@@ -1339,12 +1534,59 @@ mod tests {
         let w = |id: i64| ways(&[(id, vec![1, 2])]);
         let r = || relations(&[(1, vec![(1, 1)])]);
         let cases: Vec<(&str, Vec<Vec<u8>>, [u64; 3])> = vec![
-            ("between-ways", vec![n(), w(1), w(2), e.clone(), w(3), r()], [3, 3, 1]),
-            ("trailing", vec![nodes(&[1]), nodes(&[2]), nodes(&[3]), w(1), e.clone()], [3, 1, 0]),
-            ("before-rels", vec![n(), w(1), e.clone(), w(2), r()], [3, 2, 1]),
-            ("changesets", vec![c.clone(), n(), c.clone(), w(1), c.clone(), c.clone(), w(2), c.clone(), r(), c.clone()], [3, 2, 1]),
-            ("many", vec![n(), e.clone(), e.clone(), e.clone(), w(1), e.clone(), e.clone(), w(2), e.clone(), w(3), e.clone()], [3, 3, 0]),
-            ("nodes-only", vec![nodes(&[1]), e.clone(), e.clone(), nodes(&[2])], [2, 0, 0]),
+            (
+                "between-ways",
+                vec![n(), w(1), w(2), e.clone(), w(3), r()],
+                [3, 3, 1],
+            ),
+            (
+                "trailing",
+                vec![nodes(&[1]), nodes(&[2]), nodes(&[3]), w(1), e.clone()],
+                [3, 1, 0],
+            ),
+            (
+                "before-rels",
+                vec![n(), w(1), e.clone(), w(2), r()],
+                [3, 2, 1],
+            ),
+            (
+                "changesets",
+                vec![
+                    c.clone(),
+                    n(),
+                    c.clone(),
+                    w(1),
+                    c.clone(),
+                    c.clone(),
+                    w(2),
+                    c.clone(),
+                    r(),
+                    c.clone(),
+                ],
+                [3, 2, 1],
+            ),
+            (
+                "many",
+                vec![
+                    n(),
+                    e.clone(),
+                    e.clone(),
+                    e.clone(),
+                    w(1),
+                    e.clone(),
+                    e.clone(),
+                    w(2),
+                    e.clone(),
+                    w(3),
+                    e.clone(),
+                ],
+                [3, 3, 0],
+            ),
+            (
+                "nodes-only",
+                vec![nodes(&[1]), e.clone(), e.clone(), nodes(&[2])],
+                [2, 0, 0],
+            ),
             ("no-elements", vec![e.clone(), c.clone()], [0, 0, 0]),
         ];
         for (name, blocks, want) in cases {
@@ -1355,9 +1597,18 @@ mod tests {
         }
         // Out of order across empty blocks is still refused.
         for (name, blocks) in [
-            ("unsorted-nodes", vec![nodes(&[5]), e.clone(), [nodes(&[3]), w(1)].concat()]),
-            ("unsorted-ways", vec![n(), w(5), e.clone(), e.clone(), w(4), r()]),
-            ("unsorted-types", vec![n(), w(5), e.clone(), nodes(&[9]), r()]),
+            (
+                "unsorted-nodes",
+                vec![nodes(&[5]), e.clone(), [nodes(&[3]), w(1)].concat()],
+            ),
+            (
+                "unsorted-ways",
+                vec![n(), w(5), e.clone(), e.clone(), w(4), r()],
+            ),
+            (
+                "unsorted-types",
+                vec![n(), w(5), e.clone(), nodes(&[9]), r()],
+            ),
         ] {
             let err = format!("{:#}", try_build(&dir, name, &blocks).1.unwrap_err());
             assert!(err.contains("not sorted"), "{name}: {err}");
@@ -1378,19 +1629,48 @@ mod tests {
         let w2 = ways(&[(3, vec![4, 5, 99])]);
         let r1 = relations(&[(1, vec![(1, 1), (1, 3), (0, 5)]), (2, vec![(2, 1)])]);
         let cases: Vec<(&str, Vec<Vec<u8>>)> = vec![
-            ("one-block", vec![[n1.clone(), n2.clone(), w1.clone(), w2.clone(), r1.clone()].concat()]),
-            ("node-way", vec![n1.clone(), [n2.clone(), w1.clone()].concat(), [w2.clone(), r1.clone()].concat()]),
-            ("node-rel", vec![[n1.clone(), n2.clone()].concat(), [w1.clone(), w2.clone()].concat(), r1.clone()]),
-            ("no-ways", vec![n1.clone(), [n2.clone(), r1.clone()].concat()]),
+            (
+                "one-block",
+                vec![[n1.clone(), n2.clone(), w1.clone(), w2.clone(), r1.clone()].concat()],
+            ),
+            (
+                "node-way",
+                vec![
+                    n1.clone(),
+                    [n2.clone(), w1.clone()].concat(),
+                    [w2.clone(), r1.clone()].concat(),
+                ],
+            ),
+            (
+                "node-rel",
+                vec![
+                    [n1.clone(), n2.clone()].concat(),
+                    [w1.clone(), w2.clone()].concat(),
+                    r1.clone(),
+                ],
+            ),
+            (
+                "no-ways",
+                vec![n1.clone(), [n2.clone(), r1.clone()].concat()],
+            ),
         ];
         for (name, blocks) in cases {
             let (out, r) = try_build(&dir, name, &blocks);
             let rep = r.unwrap_or_else(|e| panic!("{name}: {e:#}"));
-            let want = if name == "no-ways" { [5, 0, 2] } else { [5, 3, 2] };
+            let want = if name == "no-ways" {
+                [5, 0, 2]
+            } else {
+                [5, 3, 2]
+            };
             assert_eq!(rep.counts, want, "{name}");
             check_file(&out, &dir.join(format!("{name}.osm.pbf")));
         }
-        let e = format!("{:#}", try_build(&dir, "mixed-unsorted", &[[w1, n1].concat()]).1.unwrap_err());
+        let e = format!(
+            "{:#}",
+            try_build(&dir, "mixed-unsorted", &[[w1, n1].concat()])
+                .1
+                .unwrap_err()
+        );
         assert!(e.contains("not sorted"), "{e}");
         std::fs::remove_dir_all(&dir).ok();
     }
@@ -1410,7 +1690,11 @@ mod tests {
             ("none", vec![], false),
         ];
         for (name, info, meta) in cases {
-            let (out, r) = try_build(&dir, name, &[dense(&pts, &info), ways(&[(1, vec![1, 2, 3])])]);
+            let (out, r) = try_build(
+                &dir,
+                name,
+                &[dense(&pts, &info), ways(&[(1, vec![1, 2, 3])])],
+            );
             r.unwrap();
             let s = check_file(&out, &dir.join(format!("{name}.osm.pbf")));
             assert_eq!(s.sb.has_metadata(), meta, "{name}");
@@ -1424,7 +1708,11 @@ mod tests {
     #[test]
     fn output_checks() {
         let dir = scratch("output");
-        let input = write(&dir, "in.osm.pbf", &plain(&[nodes(&[1, 2]), ways(&[(1, vec![1, 2])])]));
+        let input = write(
+            &dir,
+            "in.osm.pbf",
+            &plain(&[nodes(&[1, 2]), ways(&[(1, vec![1, 2])])]),
+        );
         let pbf = std::fs::read(&input).unwrap();
         let o = opts(&dir);
         let e = format!("{:#}", build(&input, &input, &o).unwrap_err());
@@ -1482,7 +1770,10 @@ mod tests {
         build(&input, &out, &o).unwrap();
         check_file(&out, &input);
 
-        let e = format!("{:#}", build(&input, &dir.join("no/such/dir/out.mosaic"), &o).unwrap_err());
+        let e = format!(
+            "{:#}",
+            build(&input, &dir.join("no/such/dir/out.mosaic"), &o).unwrap_err()
+        );
         assert!(e.contains("does not exist"), "{e}");
 
         // An output that cannot be written is refused before any work.
@@ -1491,7 +1782,9 @@ mod tests {
         // SAFETY: geteuid has no preconditions.
         if unsafe { libc::geteuid() } != 0 {
             use std::os::unix::fs::PermissionsExt;
-            let set = |p: &Path, mode: u32| std::fs::set_permissions(p, std::fs::Permissions::from_mode(mode)).unwrap();
+            let set = |p: &Path, mode: u32| {
+                std::fs::set_permissions(p, std::fs::Permissions::from_mode(mode)).unwrap()
+            };
             set(&out, 0o444);
             let e = format!("{:#}", build(&input, &out, &o).unwrap_err());
             assert!(e.contains("cannot be written"), "{e}");
@@ -1500,7 +1793,10 @@ mod tests {
             let ro = dir.join("read-only");
             std::fs::create_dir_all(&ro).unwrap();
             set(&ro, 0o555);
-            let e = format!("{:#}", build(&input, &ro.join("out.mosaic"), &o).unwrap_err());
+            let e = format!(
+                "{:#}",
+                build(&input, &ro.join("out.mosaic"), &o).unwrap_err()
+            );
             set(&ro, 0o755);
             assert!(e.contains("cannot be written"), "{e}");
         }
@@ -1539,7 +1835,10 @@ mod tests {
                 }
             });
         }
-        assert!(built > 5 && refused > 10, "{built} built, {refused} refused");
+        assert!(
+            built > 5 && refused > 10,
+            "{built} built, {refused} refused"
+        );
         std::fs::remove_dir_all(&dir).ok();
     }
 }

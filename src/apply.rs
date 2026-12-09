@@ -190,7 +190,9 @@ impl<'a> Applier<'a> {
         }
         let mut t = home;
         loop {
-            if (!self.pending.is_empty() && self.pending.contains(&t)) || self.store.dir.is_root(t)? {
+            if (!self.pending.is_empty() && self.pending.contains(&t))
+                || self.store.dir.is_root(t)?
+            {
                 return Ok(t);
             }
             match t.parent() {
