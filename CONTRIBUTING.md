@@ -119,4 +119,6 @@ It must end with `phase-test: PASSED`.
 2. Merge to `main`, then tag: `git tag v0.1.0 && git push origin v0.1.0`.
 3. The release workflow builds the binaries for Linux (x86_64, aarch64) and
    macOS (arm64) and makes a draft release with them and the version's
-   section of the changelog. Check it and publish it.
+   section of the changelog. Check it and publish it. If a build failed,
+   for instance because no macOS runner was free, the draft says which
+   archive is missing; re-run the failed job and it is added to the draft.

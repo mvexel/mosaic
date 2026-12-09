@@ -66,8 +66,12 @@ jobs:
           name: ${{ matrix.target }}
           path: dist/*.tar.gz*
 
+  # Runs when some builds failed too, so a target whose runner is not
+  # available (macOS runners can queue past their limit) does not hold back
+  # the others: the draft lists what is missing, and re-running the failed
+  # build adds its archive to the same draft.
   release:
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: ${{ !cancelled() && startsWith(github.ref, 'refs/tags/v') }}
     needs: build
     runs-on: ubuntu-latest
     permissions:
@@ -95,7 +99,17 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "${GITHUB_REF_NAME}" dist/* \
-            --draft --verify-tag \
-            --title "Mosaic ${GITHUB_REF_NAME#v}" \
-            --notes-file notes.md
+          ls dist
+          test -n "$(ls dist/*.tar.gz 2>/dev/null)" || { echo "no archives"; exit 1; }
+          if gh release view "${GITHUB_REF_NAME}" > /dev/null 2>&1; then
+            gh release upload "${GITHUB_REF_NAME}" dist/* --clobber
+          else
+            gh release create "${GITHUB_REF_NAME}" dist/* \
+              --draft --verify-tag \
+              --title "Mosaic ${GITHUB_REF_NAME#v}" \
+              --notes-file notes.md
+          fi
+          for t in x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu aarch64-apple-darwin; do
+            ls dist/*-$t.tar.gz > /dev/null 2>&1 ||
+              echo "::warning::no archive for $t: re-run its failed build job to add it to the draft"
+          done
