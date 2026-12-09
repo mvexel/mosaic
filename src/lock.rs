@@ -36,7 +36,7 @@
 
 use anyhow::{bail, Context, Result};
 use std::fs::{File, OpenOptions};
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{fence, AtomicU64, Ordering};
@@ -103,7 +103,9 @@ fn held_elsewhere(f: &File, off: u64) -> Result<bool> {
 /// file open: one descriptor, because closing any descriptor of a file
 /// drops all of the process's POSIX locks on it.
 struct Shared {
-    key: (u64, u64),
+    /// Device and inode of the data file. A file built under another name
+    /// changes it when it is renamed into place (`Writer::rekey`).
+    key: Mutex<(u64, u64)>,
     file: File,
     map: memmap2::MmapRaw,
     st: Mutex<State>,
@@ -229,8 +231,10 @@ fn nonce() -> u64 {
     xxhash_rust::xxh3::xxh3_64(&[t.to_le_bytes(), (std::process::id() as u64).to_le_bytes()].concat())
 }
 
-/// Where the lock file of a data file may be: next to it, else in
-/// `MOSAIC_LOCK_DIR`.
+/// Where the lock file of a data file may be: next to the name it was
+/// opened by, else in `MOSAIC_LOCK_DIR`. A symbolic link is not resolved,
+/// as in version 1.0 of the format: processes that open one file by
+/// different names do not see each other.
 fn candidates(path: &Path, key: (u64, u64)) -> Vec<PathBuf> {
     let mut name = path.file_name().map(|n| n.to_os_string()).unwrap_or_default();
     name.push(".lock");
@@ -241,25 +245,77 @@ fn candidates(path: &Path, key: (u64, u64)) -> Vec<PathBuf> {
     v
 }
 
+/// The first lock file that can be opened for writing. A place where the
+/// file cannot be written (a read-only directory or file system) is
+/// passed over. Any other failure is an error, and so is a symbolic link:
+/// following one in a shared directory would let another user choose which
+/// file is written.
+fn open_lock_file(path: &Path, key: (u64, u64)) -> Result<Option<(File, PathBuf)>> {
+    for p in candidates(path, key) {
+        let r = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&p);
+        match r {
+            Ok(f) => return Ok(Some((f, p))),
+            Err(e) if matches!(e.raw_os_error(), Some(libc::EACCES | libc::EPERM | libc::EROFS | libc::ENOENT)) => {}
+            Err(e) if e.raw_os_error() == Some(libc::ELOOP) => {
+                bail!("lock file {} is a symbolic link; remove it", p.display())
+            }
+            Err(e) => return Err(e).with_context(|| format!("lock file {}", p.display())),
+        }
+    }
+    Ok(None)
+}
+
+/// Refuse a file that is not a lock file of this version: something else
+/// that happens to have the name must not be overwritten. An empty file, or
+/// one of zeros, is a lock file being created. A file of the lock file's
+/// size whose header is damaged is a lock file too, and is rewritten.
+fn check_lock_file(file: &File, p: &Path) -> Result<()> {
+    use std::os::unix::fs::FileExt;
+    let md = file.metadata().with_context(|| format!("lock file {}", p.display()))?;
+    if !md.is_file() {
+        bail!("lock file {} is not a regular file", p.display());
+    }
+    let mut h = [0u8; 16];
+    let n = file.read_at(&mut h, 0).with_context(|| format!("lock file {}", p.display()))?;
+    let h = &h[..n];
+    let zero = h.iter().all(|&b| b == 0);
+    let ours = h.len() >= 12 && &h[..8] == MAGIC;
+    if ours && u32::from_le_bytes([h[8], h[9], h[10], h[11]]) != 1 {
+        bail!(
+            "lock file {} is of another version; a newer mosaic may be using the file",
+            p.display()
+        );
+    }
+    if !zero && !ours && md.len() != SIZE as u64 {
+        bail!("{} is not a Mosaic lock file; not overwriting it", p.display());
+    }
+    Ok(())
+}
+
 /// The lock file of the data file `data` (open at `path`), or None if none
 /// can be opened for writing.
 fn shared(path: &Path, data: &File) -> Result<Option<Arc<Shared>>> {
     let md = data.metadata().context("lock file: stat the data file")?;
     let key = (md.dev(), md.ino());
     let mut reg = REGISTRY.lock().unwrap();
-    if let Some(s) = reg.iter().find(|s| s.key == key) {
+    if let Some(s) = reg.iter().find(|s| *s.key.lock().unwrap() == key) {
         return Ok(Some(s.clone()));
     }
-    let Some(file) = candidates(path, key).into_iter().find_map(|p| {
-        OpenOptions::new().read(true).write(true).create(true).truncate(false).open(p).ok()
-    }) else {
+    let Some((file, lock_path)) = open_lock_file(path, key)? else {
         return Ok(None);
     };
+    check_lock_file(&file, &lock_path)?;
     if file.metadata()?.len() < SIZE as u64 {
         file.set_len(SIZE as u64).context("lock file: size")?;
     }
     let map = memmap2::MmapOptions::new().len(SIZE).map_raw(&file).context("lock file: map")?;
-    let s = Arc::new(Shared { key, file, map, st: Mutex::new(State::default()) });
+    let s = Arc::new(Shared { key: Mutex::new(key), file, map, st: Mutex::new(State::default()) });
     // Every opener writes the same header; a header naming another file is
     // left from a file that was replaced, and is rewritten.
     let header_ok = s.word(0).load(Ordering::SeqCst) == u64::from_le_bytes(*MAGIC)
@@ -354,6 +410,20 @@ impl Writer {
         Ok(Writer { shared: Some(s) })
     }
 
+    /// The data file is now `data`, renamed over the one the lock was
+    /// taken for: this process's stores of it share the lock file, and the
+    /// header names it.
+    pub fn rekey(&self, data: &File) -> Result<()> {
+        let md = data.metadata().context("lock file: stat the data file")?;
+        let key = (md.dev(), md.ino());
+        let s = self.shared.as_ref().unwrap();
+        let _reg = REGISTRY.lock().unwrap();
+        *s.key.lock().unwrap() = key;
+        s.word(16).store(key.0, Ordering::SeqCst);
+        s.word(24).store(key.1, Ordering::SeqCst);
+        Ok(())
+    }
+
     /// The oldest generation a reader uses, if any reads the file.
     pub fn oldest_reader(&self) -> Result<Option<u64>> {
         self.shared.as_ref().unwrap().oldest_reader()
@@ -364,8 +434,8 @@ impl Writer {
     /// generation from before them.
     pub fn retire_below(&self, gen: u64) -> Result<u64> {
         Ok(match self.oldest_reader()? {
-            Some(r) => (r + 1).min(gen + 1),
-            None => gen + 1,
+            Some(r) => r.saturating_add(1).min(gen.saturating_add(1)),
+            None => gen.saturating_add(1),
         })
     }
 }
@@ -391,4 +461,25 @@ pub fn readers(path: &Path, data: &File) -> Result<Vec<(u64, u64)>> {
     let v = s.readers();
     release(s);
     Ok(v?.into_iter().map(|(_, g, p)| (g, p)).collect())
+}
+
+/// Whether a lock file of the data file `data` (open at `path`) exists,
+/// naming its device and inode: Mosaic has opened this very file to write
+/// it. Nothing is created.
+pub fn names(path: &Path, data: &File) -> bool {
+    use std::os::unix::fs::FileExt;
+    let Ok(md) = data.metadata() else {
+        return false;
+    };
+    let key = (md.dev(), md.ino());
+    candidates(path, key).into_iter().any(|p| {
+        let mut h = [0u8; 32];
+        let Ok(f) = File::open(p) else {
+            return false;
+        };
+        f.read_exact_at(&mut h, 0).is_ok()
+            && &h[..8] == MAGIC
+            && h[16..24] == key.0.to_le_bytes()
+            && h[24..32] == key.1.to_le_bytes()
+    })
 }

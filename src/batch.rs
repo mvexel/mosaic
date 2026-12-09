@@ -383,16 +383,18 @@ impl Batch {
     /// Estimated stored bytes of a row; block sizes are bounded in this unit.
     #[inline]
     pub fn node_weight(&self, row: u32) -> u32 {
-        8 + 6 * self.n_tag[row as usize].len
+        8u32.saturating_add(self.n_tag[row as usize].len.saturating_mul(6))
     }
     #[inline]
     pub fn way_weight(&self, row: u32) -> u32 {
-        12 + 6 * self.w_ref[row as usize].len + 4 * self.w_tag[row as usize].len
+        12u32
+            .saturating_add(self.w_ref[row as usize].len.saturating_mul(6))
+            .saturating_add(self.w_tag[row as usize].len.saturating_mul(4))
     }
     pub fn rel_weight(&self, row: u32) -> u32 {
-        let mut w = 16 + 4 * self.r_tag[row as usize].len;
+        let mut w = 16u32.saturating_add(self.r_tag[row as usize].len.saturating_mul(4));
         for m in self.r_mem[row as usize].range() {
-            w += 4 + 4 * self.m_geom[m].len;
+            w = w.saturating_add(4).saturating_add(self.m_geom[m].len.saturating_mul(4));
         }
         w
     }
