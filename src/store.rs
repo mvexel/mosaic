@@ -830,19 +830,20 @@ impl Page {
 /// caller is the one thread that sees the IDs in order, and encoding its
 /// pages there held a bulk build to the speed of that thread.
 pub struct IdMapBuilder {
-    page_no: u32,
+    page_no: u64,
     page: Page,
     last: Tile,
     started: bool,
     pub runs: u64,
     /// Finished pages that have not been handed to the pool yet.
-    pending: Vec<(u32, Page)>,
+    pending: Vec<(u64, Page)>,
     encoded: (
-        Option<mpsc::Sender<Vec<(u32, Vec<u8>)>>>,
-        mpsc::Receiver<Vec<(u32, Vec<u8>)>>,
+        Option<mpsc::Sender<Vec<(u64, Vec<u8>)>>>,
+        mpsc::Receiver<Vec<(u64, Vec<u8>)>>,
     ),
-    /// Every page, in page order, once `finish` has returned.
-    pub done: Vec<(u32, Vec<u8>)>,
+    /// Every page, in page order, once `finish` has returned. Page numbers
+    /// reach 2^46: IDs go up to 2^62.
+    pub done: Vec<(u64, Vec<u8>)>,
 }
 
 impl Default for IdMapBuilder {
@@ -893,7 +894,7 @@ impl IdMapBuilder {
 
     pub fn push(&mut self, id: i64, t: Tile) -> Result<()> {
         check_id(id)?;
-        let pn = (id as u64 >> PAGE_BITS) as u32;
+        let pn = id as u64 >> PAGE_BITS;
         let off = (id as u64 & (PAGE_SIZE as u64 - 1)) as u32;
         if !self.started || pn != self.page_no {
             if self.started && pn < self.page_no {
