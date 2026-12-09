@@ -102,7 +102,8 @@ enum Cmd {
     Extract {
         file: PathBuf,
         output: PathBuf,
-        /// min_lon,min_lat,max_lon,max_lat in degrees
+        /// Two corners in degrees, LONG1,LAT1,LONG2,LAT2, read as osmium
+        /// reads them.
         #[arg(
             short = 'b',
             long,
@@ -117,7 +118,8 @@ enum Cmd {
         /// simple, complete_ways or smart, as in osmium extract.
         #[arg(short = 's', long, default_value = "complete_ways")]
         strategy: String,
-        /// Strategy option, key=value (smart: types, complete-partial-relations, tags).
+        /// Strategy option, key=value (complete_ways: relations; smart:
+        /// types, complete-partial-relations, tags).
         #[arg(short = 'S', long = "option")]
         options: Vec<String>,
         #[arg(long)]
@@ -487,7 +489,7 @@ fn main() -> Result<()> {
             tmp,
         } => {
             let area = match (bbox, polygon) {
-                (Some(b), _) => polygon::Area::Box(parse_bbox(&b)?),
+                (Some(b), _) => polygon::Area::Box(polygon::parse_bbox(&b)?),
                 (None, Some(p)) => {
                     let poly = polygon::Polygon::read(&p)?;
                     let e = poly.envelope();

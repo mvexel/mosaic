@@ -99,10 +99,11 @@ fn model(o: &Osm, area: &Area, s: &Strategy) -> Ids {
                 }
             }
         }
-        Strategy::CompleteWays | Strategy::Smart(_) => {
+        Strategy::CompleteWays { .. } | Strategy::Smart(_) => {
+            let relations = *s != Strategy::CompleteWays { relations: false };
             for (id, mem, tags) in &o.rels {
                 let Strategy::Smart(sm) = s else {
-                    if mem.iter().any(member_in) {
+                    if relations && mem.iter().any(member_in) {
                         rels.insert(*id);
                     }
                     continue;
@@ -346,6 +347,32 @@ fn extracts_match_osmium_rules() {
         "polygon over all",
         Area::Polygon(Polygon::from_poly(&square).unwrap()),
     ));
+    let d = |v: i32| v as f64 / 1e7;
+    let c = sub(2, 2, 8, 8);
+    let (x0, y0, x1, y1) = (d(c.min_lon), d(c.min_lat), d(c.max_lon), d(c.max_lat));
+    let xm = (x0 + x1) / 2.0;
+    // GeoJSON rings left open, which osmium does not close. The result
+    // changes at the envelope and west of the ends of the ring.
+    for ring in [
+        format!("[{x0},{y0}],[{x1},{y0}],[{x1},{y1}],[{xm},{y1}]"),
+        format!("[{xm},{y0}],[{x1},{y1}],[{x0},{y1}],[{x0},{y0}]"),
+    ] {
+        let g = format!(r#"{{"type":"Polygon","coordinates":[[{ring}]]}}"#);
+        areas.push((
+            "open ring",
+            Area::Polygon(Polygon::from_geojson(&g).unwrap()),
+        ));
+    }
+    // Holes that reach below the envelope: by more than a band, so that
+    // osmium leaves their slanted segments out, and by less.
+    for below in [1.25, 0.5] {
+        let yb = y0 - (y1 - y0) * below;
+        let (xa, xb, ym) = (x0 + (x1 - x0) * 0.3, x0 + (x1 - x0) * 0.7, (y0 + y1) / 2.0);
+        let t = format!(
+            "h\n1\n {x0} {y0}\n {x1} {y0}\n {x1} {y1}\n {x0} {y1}\nEND\n!2\n {xa} {ym}\n {xm} {yb}\n {xb} {ym}\nEND\nEND\n"
+        );
+        areas.push(("hole below", Area::Polygon(Polygon::from_poly(&t).unwrap())));
+    }
 
     let smart = |opts: &[&str]| {
         let o: Vec<String> = opts.iter().map(|s| s.to_string()).collect();
@@ -353,7 +380,8 @@ fn extracts_match_osmium_rules() {
     };
     let strategies = [
         Strategy::Simple,
-        Strategy::CompleteWays,
+        Strategy::CompleteWays { relations: true },
+        Strategy::parse("complete_ways", &["relations=false".to_string()]).unwrap(),
         Strategy::Smart(Smart::default()),
         smart(&["types=any"]),
         smart(&["types=multipolygon,route", "complete-partial-relations=50"]),
@@ -384,28 +412,43 @@ fn extracts_match_osmium_rules() {
 
 #[test]
 fn strategy_options() {
-    let s = Strategy::parse("smart", &[]).unwrap();
-    assert_eq!(s, Strategy::Smart(Smart::default()));
     let o = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
-    let Strategy::Smart(s) = Strategy::parse("smart", &o(&["types"])).unwrap() else {
-        panic!()
+    let smart = |v: &[&str]| match Strategy::parse("smart", &o(v)).unwrap() {
+        Strategy::Smart(s) => s,
+        s => panic!("{s:?}"),
     };
-    assert!(s.types.is_empty());
-    let Strategy::Smart(s) =
-        Strategy::parse("smart", &o(&["types=a,,b", "complete-partial-relations=0"])).unwrap()
-    else {
-        panic!()
-    };
+    assert_eq!(smart(&[]), Smart::default());
+    assert!(smart(&["types"]).types.is_empty());
+    let s = smart(&["types=a,,b", "complete-partial-relations=0"]);
     assert_eq!(s.types, vec![b"a".to_vec(), b"b".to_vec()]);
     assert_eq!(s.percent, 100);
-    let Strategy::Smart(s) = Strategy::parse(
-        "smart",
-        &o(&["complete-partial-relations=40x", "tags=k,a=b"]),
-    )
-    .unwrap() else {
-        panic!()
-    };
-    assert_eq!(s.percent, 40);
+    // osmium's str_to_int: the whole value must be a number, or it is 0,
+    // and 0 means no partial completion.
+    for (v, p) in [
+        ("40", 40),
+        (" +40", 40),
+        ("40x", 100),
+        ("50%", 100),
+        ("40 ", 100),
+        ("true", 100),
+        ("-5", 100),
+        ("101", 100),
+        ("99999999999999999999", 100),
+    ] {
+        let s = smart(&[&format!("complete-partial-relations={v}")]);
+        assert_eq!(s.percent, p, "{v}");
+    }
+    assert_eq!(smart(&["complete-partial-relations"]).percent, 100);
+    // The last value of a key counts, an empty one too.
+    assert_eq!(
+        smart(&[
+            "complete-partial-relations=50",
+            "complete-partial-relations="
+        ])
+        .percent,
+        100
+    );
+    let s = smart(&["tags=k,a=b", "relations=false"]);
     assert_eq!(
         s.tags,
         Some(vec![
@@ -413,6 +456,28 @@ fn strategy_options() {
             (b"a".to_vec(), Some(b"b".to_vec()))
         ])
     );
-    assert!(Strategy::parse("complete_ways", &o(&["types=any"])).is_err());
+    // complete_ways knows relations=false; other options are ignored.
+    let cw = |v: &[&str]| Strategy::parse("complete_ways", &o(v)).unwrap();
+    assert_eq!(cw(&[]), Strategy::CompleteWays { relations: true });
+    assert_eq!(
+        cw(&["types=any"]),
+        Strategy::CompleteWays { relations: true }
+    );
+    assert_eq!(
+        cw(&["relations=false"]),
+        Strategy::CompleteWays { relations: false }
+    );
+    assert_eq!(
+        cw(&["relations=no"]),
+        Strategy::CompleteWays { relations: false }
+    );
+    assert_eq!(
+        cw(&["relations"]),
+        Strategy::CompleteWays { relations: true }
+    );
+    assert_eq!(
+        Strategy::parse("simple", &o(&["relations=false"])).unwrap(),
+        Strategy::Simple
+    );
     assert!(Strategy::parse("careful", &[]).is_err());
 }

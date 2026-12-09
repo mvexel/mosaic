@@ -10,7 +10,8 @@
 # Environment:
 #   STRATEGIES   strategies to run (default: complete_ways; all three:
 #                "simple complete_ways smart")
-#   OPTIONS      -S options for smart, space-separated (default: none)
+#   OPTIONS      -S options, space-separated, for every strategy (default:
+#                none)
 #   KEEP=1       keep the output files
 #   GNU_TIME     GNU time (default /usr/bin/time)
 set -euo pipefail
@@ -28,9 +29,7 @@ run() {
     args=(--bbox="$area")
     oargs=(-b "$area")
   fi
-  if [ "$strategy" = smart ]; then
-    for o in ${OPTIONS:-}; do opts+=(-S "$o"); done
-  fi
+  for o in ${OPTIONS:-}; do opts+=(-S "$o"); done
   local tag="$name-$strategy"
   echo "== $name  ${area}  -s $strategy ${opts[*]:-}"
   "$TIME" -f "mosaic: %e s wall, %U+%S s cpu, %M KiB RSS" \

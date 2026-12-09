@@ -20,7 +20,8 @@
 //!   whose first node or way member is such a node or way. osmium looks at
 //!   that one member only, and so does this.
 //! - `complete_ways`: as `simple`, and every node of those ways, and the
-//!   parent relations of the selected relations, recursively.
+//!   parent relations of the selected relations, recursively. With
+//!   `-S relations=false`, no relations.
 //! - `smart`: as `complete_ways`, and for each relation selected by a
 //!   member of the area that has a wanted type (`multipolygon` unless
 //!   options say otherwise) and at least one tag, its node and way members
@@ -37,14 +38,17 @@ use crate::store::{Directory, Extent, Store, REL, WAY};
 use crate::tile::{BBox, Tile, NO_COORD, ZMAX};
 use anyhow::{bail, Result};
 use rayon::prelude::*;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 /// How an extract completes what it finds in the area; osmium's
 /// strategies of the same names.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Strategy {
     Simple,
-    CompleteWays,
+    /// With `relations` false, osmium's `-S relations=false`: no relations.
+    CompleteWays {
+        relations: bool,
+    },
     Smart(Smart),
 }
 
@@ -74,21 +78,34 @@ impl Default for Smart {
 impl Strategy {
     /// A strategy by osmium's name, with osmium's `-S` options as
     /// `key=value` strings. A key without a value has the value `true`.
+    /// As in osmium, the last value of a key counts, and unknown keys are
+    /// ignored with a warning.
     pub fn parse(name: &str, options: &[String]) -> Result<Strategy> {
-        let s = match name {
-            "simple" => Strategy::Simple,
-            "complete_ways" => Strategy::CompleteWays,
-            "smart" => Strategy::Smart(Smart::default()),
-            _ => bail!("unknown strategy {name:?}: simple, complete_ways or smart"),
-        };
-        let Strategy::Smart(mut sm) = s else {
-            if !options.is_empty() {
-                bail!("strategy {name} takes no options");
-            }
-            return Ok(s);
-        };
+        let mut opts: BTreeMap<&str, &str> = BTreeMap::new();
         for o in options {
             let (k, v) = o.split_once('=').unwrap_or((o, "true"));
+            opts.insert(k, v);
+        }
+        let known: &[&str] = match name {
+            "simple" => &[],
+            "complete_ways" => &["relations"],
+            "smart" => &["types", "complete-partial-relations", "tags"],
+            _ => bail!("unknown strategy {name:?}: simple, complete_ways or smart"),
+        };
+        for k in opts.keys().filter(|k| !known.contains(k)) {
+            eprintln!("warning: ignoring unknown option {k:?} for strategy {name}");
+        }
+        let mut sm = Smart::default();
+        match name {
+            "simple" => return Ok(Strategy::Simple),
+            "complete_ways" => {
+                // osmium's `is_false`.
+                let relations = !matches!(opts.get("relations"), Some(&"false" | &"no"));
+                return Ok(Strategy::CompleteWays { relations });
+            }
+            _ => {}
+        }
+        for (&k, &v) in &opts {
             match k {
                 "types" => {
                     sm.types = if v.is_empty() || v == "any" || v == "true" {
@@ -97,21 +114,9 @@ impl Strategy {
                         split_list(v)
                     };
                 }
-                "complete-partial-relations" => {
-                    if !v.is_empty() {
-                        // osmium reads the leading integer.
-                        let digits: String = v
-                            .trim_start()
-                            .chars()
-                            .enumerate()
-                            .take_while(|&(i, c)| c.is_ascii_digit() || (i == 0 && c == '-'))
-                            .map(|(_, c)| c)
-                            .collect();
-                        let Ok(p) = digits.parse::<i64>() else {
-                            bail!("complete-partial-relations needs a number, not {v:?}");
-                        };
-                        sm.percent = if p <= 0 || p > 100 { 100 } else { p as u64 };
-                    }
+                "complete-partial-relations" if !v.is_empty() => {
+                    let p = str_to_int(v);
+                    sm.percent = if p == 0 || p > 100 { 100 } else { p };
                 }
                 "tags" => {
                     sm.tags = Some(
@@ -124,7 +129,7 @@ impl Strategy {
                             .collect(),
                     );
                 }
-                _ => eprintln!("warning: ignoring unknown option {k:?} of strategy smart"),
+                _ => {}
             }
         }
         Ok(Strategy::Smart(sm))
@@ -133,9 +138,24 @@ impl Strategy {
     pub fn name(&self) -> &'static str {
         match self {
             Strategy::Simple => "simple",
-            Strategy::CompleteWays => "complete_ways",
+            Strategy::CompleteWays { .. } => "complete_ways",
             Strategy::Smart(_) => "smart",
         }
+    }
+}
+
+/// osmium's `str_to_int`: digits after optional white space and a sign,
+/// to the end of the text. Anything else, a negative number or one too
+/// large for a signed 64-bit integer, is 0.
+fn str_to_int(v: &str) -> u64 {
+    let t = v.trim_start_matches([' ', '\t', '\n', '\x0b', '\x0c', '\r']);
+    let d = t.strip_prefix('+').unwrap_or(t);
+    if d.is_empty() || !d.bytes().all(|c| c.is_ascii_digit()) {
+        return 0;
+    }
+    match d.parse::<u64>() {
+        Ok(n) if n < i64::MAX as u64 => n,
+        _ => 0,
     }
 }
 
@@ -309,6 +329,7 @@ pub fn extract(
     st.blocks_inside = cands.iter().filter(|c| c.cover == Cover::Inside).count();
     st.bytes_candidates = cands.iter().map(|c| c.ext.len as u64).sum();
     let simple = *strategy == Strategy::Simple;
+    let relations = *strategy != Strategy::CompleteWays { relations: false };
     let complete = !simple;
     let smart = match strategy {
         Strategy::Smart(s) => Some(s),
@@ -334,7 +355,12 @@ pub fn extract(
                     };
                     // Relations are inflated only if one of them can reach
                     // into the area.
-                    let peek = dec.rel_boxes(&data, boxes)?;
+                    let peek = if relations {
+                        dec.rel_boxes(&data, boxes)?
+                    } else {
+                        boxes.clear();
+                        header_len(&data)
+                    };
                     let rels_meet = boxes.iter().any(|x: &BBox| {
                         !x.is_empty()
                             && (inside

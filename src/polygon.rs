@@ -12,6 +12,15 @@
 //!   segment whose first end is the higher, a point on it is not west of
 //!   it; for the other direction it is. Outer rings run counter-clockwise
 //!   and inner rings clockwise, so the direction of a segment is known.
+//! - osmium keeps the segments in bands of latitude, and a segment that
+//!   starts one band or more below the envelope falls in no band. It never
+//!   counts. Only an inner ring that leaves the envelope has such segments.
+//!
+//! An extract skips the tiles that no point of the area can be in. Across a
+//! tile with no line of the boundary in it, the result is the same at every
+//! point in the envelope. The boundary is the segments, the edges of the
+//! envelope, and, for a ring that is not closed, the lines west from its
+//! two ends.
 //!
 //! Rings are read from osmium's `.poly` format or from GeoJSON (a Polygon,
 //! a MultiPolygon, a Feature with one of them, or a FeatureCollection whose
@@ -79,7 +88,11 @@ fn fix(d: f64) -> i32 {
 }
 
 pub struct Polygon {
+    /// The segments of the rings that osmium tests.
     segs: Vec<Seg>,
+    /// Where the result of `contains` can change in the envelope: the
+    /// segments, and lines west from the ends of open rings.
+    bound: Vec<Seg>,
     env: BBox,
     /// Segments by band of latitude, as osmium keeps them: a segment is in
     /// every band its latitude range meets.
@@ -98,7 +111,7 @@ impl Polygon {
     /// first outer ring are dropped, and the envelope is that of the outer
     /// rings.
     fn new(rings: Vec<Ring>) -> Result<Polygon> {
-        let mut segs = Vec::new();
+        let mut all = Vec::new();
         let mut env = BBox::EMPTY;
         let mut seen_outer = false;
         for r in &rings {
@@ -112,7 +125,7 @@ impl Polygon {
                 }
             }
             for w in r.pts.windows(2) {
-                segs.push(Seg {
+                all.push(Seg {
                     x1: w[0].0,
                     y1: w[0].1,
                     x2: w[1].0,
@@ -124,21 +137,32 @@ impl Polygon {
             bail!("polygon without an outer ring");
         }
         // Bands of latitude, ten segments to a band, at most 10 000.
-        let nb = (segs.len() as i64 / 10).clamp(1, 10_000);
+        let nb = (all.len() as i64 / 10).clamp(1, 10_000);
         let span = env.max_lat as i64 - env.min_lat as i64;
         let dy = ((span + nb - 1) / nb).max(1);
         let mut bands = vec![Vec::new(); nb as usize + 1];
         let last = bands.len() as i64 - 1;
-        for s in &segs {
+        let mut segs = Vec::new();
+        for s in &all {
             let (lo, hi) = (s.y1.min(s.y2) as i64, s.y1.max(s.y2) as i64);
-            let b0 = ((lo - env.min_lat as i64).max(0) / dy).min(last);
-            let b1 = ((hi - env.min_lat as i64).max(0) / dy).min(last);
-            for b in b0..=b1 {
+            // osmium divides with truncation and takes the first band as
+            // unsigned. A segment that starts a band or more below the
+            // envelope gets a huge first band and is in no band, so it
+            // never counts. Only an inner ring can reach there.
+            let b0 = (lo - env.min_lat as i64) / dy;
+            if b0 < 0 {
+                continue;
+            }
+            let b1 = ((hi - env.min_lat as i64) / dy).min(last);
+            for b in b0.min(last)..=b1 {
                 bands[b as usize].push(*s);
             }
+            segs.push(*s);
         }
+        let bound = boundary(&segs, &env);
         Ok(Polygon {
             segs,
+            bound,
             env,
             bands,
             dy,
@@ -178,52 +202,56 @@ impl Polygon {
         inside
     }
 
-    /// Indices of the segments of `from` that meet the rectangle (all
-    /// segments if `from` is `None`), appended to `out`.
+    /// Indices of the lines of the boundary in `from` that meet the
+    /// rectangle (all lines if `from` is `None`), appended to `out`.
     pub fn segments_meeting(&self, r: &Rect, from: Option<&[u32]>, out: &mut Vec<u32>) {
-        let meets = |i: u32| seg_meets_rect(&self.segs[i as usize], r);
+        let meets = |i: u32| seg_meets_rect(&self.bound[i as usize], r);
         match from {
             Some(f) => out.extend(f.iter().copied().filter(|&i| meets(i))),
-            None => out.extend((0..self.segs.len() as u32).filter(|&i| meets(i))),
+            None => out.extend((0..self.bound.len() as u32).filter(|&i| meets(i))),
         }
     }
 
-    /// How the rectangle lies, given the segments that meet it.
+    /// How the rectangle lies, given the lines of the boundary that meet it.
     pub fn cover(&self, r: &Rect, meeting: &[u32]) -> Cover {
         if !meeting.is_empty() {
             return Cover::Partial;
         }
-        // No boundary in the rectangle: one point decides for all.
-        let x0 = r.x0.max(-MAX_LON as i64);
-        let y0 = r.y0.max(-MAX_LAT as i64);
-        if x0 > r.x1.min(MAX_LON as i64) || y0 > r.y1.min(MAX_LAT as i64) {
-            return Cover::Outside;
-        }
-        if self.contains(x0 as i32, y0 as i32) {
-            // Points beyond the valid range are never in the area; the
-            // rectangle is inside only if it has none.
-            if r.x0 < -MAX_LON as i64
-                || r.y0 < -MAX_LAT as i64
-                || r.x1 > MAX_LON as i64
-                || r.y1 > MAX_LAT as i64
-            {
-                Cover::Partial
-            } else {
-                Cover::Inside
-            }
-        } else {
+        // No boundary in the rectangle: the even-odd result is the same at
+        // all its points in the envelope, and no point outside the
+        // envelope is in the area. One point in both decides.
+        let e = Rect::of_bbox(&self.env);
+        let (x0, y0) = (r.x0.max(e.x0), r.y0.max(e.y0));
+        if x0 > r.x1.min(e.x1) || y0 > r.y1.min(e.y1) || !self.contains(x0 as i32, y0 as i32) {
             Cover::Outside
+        } else if r.x0 >= e.x0 && r.y0 >= e.y0 && r.x1 <= e.x1 && r.y1 <= e.y1 {
+            // The envelope holds valid points only.
+            Cover::Inside
+        } else {
+            Cover::Partial
         }
     }
 
-    /// Read a polygon from a `.poly` file or a GeoJSON file. The format is
-    /// taken from the first character that is not white space.
+    /// Read a polygon from a `.poly` file or a GeoJSON file. As in osmium,
+    /// the suffix `.poly` means the first, and `.json` or `.geojson` the
+    /// second. For other names the format is taken from the first character
+    /// that is not white space.
     pub fn read(path: &Path) -> Result<Polygon> {
         let text =
             std::fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
         let what = || format!("polygon file {}", path.display());
-        if text.trim_start().starts_with('{') {
-            Polygon::from_geojson(&text).with_context(what)
+        let name = path.to_string_lossy();
+        // osmium's JSON reader skips a byte order mark.
+        let json = text.strip_prefix('\u{feff}').unwrap_or(&text);
+        let is_json = if name.ends_with(".poly") {
+            false
+        } else {
+            name.ends_with(".json")
+                || name.ends_with(".geojson")
+                || json.trim_start().starts_with('{')
+        };
+        if is_json {
+            Polygon::from_geojson(json).with_context(what)
         } else {
             Polygon::from_poly(&text).with_context(what)
         }
@@ -231,8 +259,8 @@ impl Polygon {
 
     /// osmium's reader of the `.poly` format: a name line, then rings (a
     /// header line, `!` first for an inner ring, coordinate lines, `END`),
-    /// then `END`. Further sections like it may follow. Empty lines are
-    /// skipped.
+    /// then `END`. Further sections like it may follow, and may have no
+    /// rings. Empty lines are skipped. `END` must be the whole line.
     pub fn from_poly(text: &str) -> Result<Polygon> {
         let lines: Vec<&str> = text
             .split('\n')
@@ -242,12 +270,11 @@ impl Polygon {
         if lines.is_empty() {
             bail!("empty file");
         }
-        let is_end = |l: &str| l.trim() == "END";
+        let is_end = |l: &str| l == "END";
         let mut rings = Vec::new();
         let mut i = 0;
         while i < lines.len() {
             // The name of the section.
-            let start = i;
             i += 1;
             loop {
                 let Some(&l) = lines.get(i) else {
@@ -255,7 +282,8 @@ impl Polygon {
                 };
                 if is_end(l) {
                     i += 1;
-                    if i == start + 2 {
+                    // osmium checks the first section only.
+                    if i == 2 {
                         bail!("line {i}: need at least one ring in (multi)polygon");
                     }
                     break;
@@ -370,10 +398,11 @@ fn geojson_rings(v: &json::Value, rings: &mut Vec<Ring>) -> Result<()> {
             let json::Value::Array(c) = p else {
                 bail!("coordinates must be an array");
             };
-            let (Some(json::Value::Number(x)), Some(json::Value::Number(y))) =
-                (c.first(), c.get(1))
-            else {
-                bail!("coordinates must be a pair of numbers");
+            if c.len() != 2 {
+                bail!("coordinates array must have exactly two elements");
+            }
+            let (json::Value::Number(x), json::Value::Number(y)) = (&c[0], &c[1]) else {
+                bail!("coordinates array must contain numbers");
             };
             deg.push((*x, *y));
         }
@@ -410,6 +439,38 @@ fn double_area(pts: impl Iterator<Item = (f64, f64)>) -> f64 {
     total
 }
 
+/// The lines across which the even-odd result of the segments changes,
+/// within the envelope. A segment flips the result for the points west of
+/// it, within its range of latitude. Where an even number of segments end
+/// at a point, as in a closed ring, the flips at the latitude of that point
+/// cancel. Where an odd number end, as at the ends of an open ring or of a
+/// segment osmium leaves out, the result changes along the line west from
+/// the point. So the boundary is the segments and those lines.
+fn boundary(segs: &[Seg], env: &BBox) -> Vec<Seg> {
+    let mut odd = std::collections::HashSet::new();
+    for s in segs {
+        for p in [(s.x1, s.y1), (s.x2, s.y2)] {
+            if !odd.remove(&p) {
+                odd.insert(p);
+            }
+        }
+    }
+    let mut ends: Vec<(i32, i32)> = odd.into_iter().collect();
+    ends.sort_unstable();
+    let mut out = segs.to_vec();
+    for (x, y) in ends {
+        if x >= env.min_lon && y >= env.min_lat && y <= env.max_lat {
+            out.push(Seg {
+                x1: env.min_lon,
+                y1: y,
+                x2: x,
+                y2: y,
+            });
+        }
+    }
+    out
+}
+
 /// Whether a closed segment meets a closed rectangle: their boxes overlap
 /// and the corners of the rectangle are not all strictly on one side of
 /// the segment's line.
@@ -419,7 +480,8 @@ fn seg_meets_rect(s: &Seg, r: &Rect) -> bool {
     if sx1 < r.x0 || sx0 > r.x1 || sy1 < r.y0 || sy0 > r.y1 {
         return false;
     }
-    let (dx, dy) = ((s.x2 - s.x1) as i128, (s.y2 as i64 - s.y1 as i64) as i128);
+    let dx = (s.x2 as i64 - s.x1 as i64) as i128;
+    let dy = (s.y2 as i64 - s.y1 as i64) as i128;
     let side = |cx: i64, cy: i64| {
         let d = dx * (cy - s.y1 as i64) as i128 - dy * (cx - s.x1 as i64) as i128;
         d.signum()
@@ -431,6 +493,112 @@ fn seg_meets_rect(s: &Seg, r: &Rect) -> bool {
         side(r.x1, r.y1),
     ];
     !(c.iter().all(|&v| v > 0) || c.iter().all(|&v| v < 0))
+}
+
+/// osmium's `--bbox`: four coordinates separated by commas, in the exact
+/// decimal reading of `parse_coordinate`. The box is that of the corners;
+/// a corner out of range is left out, as osmium's `Box::extend` does.
+pub fn parse_bbox(s: &str) -> Result<BBox> {
+    let c: Vec<&str> = s.split(',').collect();
+    if c.len() != 4 {
+        bail!("need exactly four coordinates in --bbox");
+    }
+    let mut b = BBox::EMPTY;
+    for k in [0, 2] {
+        let (x, y) = (parse_coordinate(c[k])?, parse_coordinate(c[k + 1])?);
+        if valid(x, y) {
+            b.add(x, y);
+        }
+    }
+    if b.is_empty() {
+        bail!("invalid bounding box in --bbox; the format is LONG1,LAT1,LONG2,LAT2");
+    }
+    Ok(b)
+}
+
+/// osmium's `string_to_location_coordinate`: degrees as decimal text to
+/// units of 10⁻⁷ degree, without floating point. Up to ten digits before
+/// the point, eight after it count, and an exponent may follow. The eighth
+/// decimal rounds half away from zero.
+pub fn parse_coordinate(s: &str) -> Result<i32> {
+    let b = s.as_bytes();
+    let at = |i: usize| b.get(i).copied().unwrap_or(0);
+    let digit = |i: usize| at(i).is_ascii_digit();
+    let bad = || anyhow::anyhow!("wrong format for coordinate: {s:?}");
+    let (mut i, mut result, mut scale) = (0, 0i64, 8i64);
+    let sign = if at(0) == b'-' {
+        i += 1;
+        -1
+    } else {
+        1
+    };
+    if at(i) != b'.' {
+        if !digit(i) {
+            return Err(bad());
+        }
+        let mut max_digits = 11;
+        while digit(i) && max_digits > 0 {
+            result = result * 10 + (at(i) - b'0') as i64;
+            i += 1;
+            max_digits -= 1;
+        }
+        if max_digits == 0 {
+            return Err(bad());
+        }
+    } else if !digit(i + 1) {
+        return Err(bad());
+    }
+    if at(i) == b'.' {
+        i += 1;
+        while scale > 0 && digit(i) {
+            result = result * 10 + (at(i) - b'0') as i64;
+            scale -= 1;
+            i += 1;
+        }
+        let mut max_digits = 20;
+        while digit(i) && max_digits > 0 {
+            i += 1;
+            max_digits -= 1;
+        }
+        if max_digits == 0 {
+            return Err(bad());
+        }
+    }
+    if at(i) == b'e' || at(i) == b'E' {
+        i += 1;
+        let esign = if at(i) == b'-' {
+            i += 1;
+            -1
+        } else {
+            1
+        };
+        if !digit(i) {
+            return Err(bad());
+        }
+        let (mut e, mut max_digits) = (0i64, 6);
+        while digit(i) && max_digits > 0 {
+            e = e * 10 + (at(i) - b'0') as i64;
+            i += 1;
+            max_digits -= 1;
+        }
+        if max_digits == 0 {
+            return Err(bad());
+        }
+        scale += e * esign;
+    }
+    while scale < 0 && result > 0 {
+        result /= 10;
+        scale += 1;
+    }
+    while scale > 0 && result != 0 {
+        result = result.checked_mul(10).ok_or_else(bad)?;
+        scale -= 1;
+    }
+    let result = (result + 5) / 10 * sign;
+    if i != b.len() {
+        bail!("characters after coordinate: {:?}", &s[i..]);
+    }
+    i32::try_from(result).map_err(|_| bad())
 }
 
 /// The area of an extract.
@@ -511,7 +679,8 @@ mod json {
     impl Value {
         pub fn get(&self, key: &str) -> Option<&Value> {
             match self {
-                Value::Object(kv) => kv.iter().find(|(k, _)| k == key).map(|(_, v)| v),
+                // Of names given twice, the last counts, as in osmium.
+                Value::Object(kv) => kv.iter().rev().find(|(k, _)| k == key).map(|(_, v)| v),
                 _ => None,
             }
         }
@@ -637,7 +806,7 @@ mod json {
                     }
                     let t = std::str::from_utf8(&self.s[start..self.i])?;
                     match t.parse::<f64>() {
-                        Ok(d) if !t.is_empty() => Ok(Value::Number(d)),
+                        Ok(d) if is_number(t.as_bytes()) && d.is_finite() => Ok(Value::Number(d)),
                         _ => bail!("JSON: bad number {t:?} at byte {start}"),
                     }
                 }
@@ -688,10 +857,42 @@ mod json {
                             _ => bail!("JSON: bad escape at byte {}", self.i),
                         }
                     }
+                    0..0x20 => bail!("JSON: control character in string at byte {}", self.i - 1),
                     _ => out.push(c),
                 }
             }
         }
+    }
+
+    /// A number by the JSON grammar: `-? (0 | [1-9][0-9]*) (.[0-9]+)?
+    /// ([eE][+-]?[0-9]+)?`.
+    fn is_number(t: &[u8]) -> bool {
+        let digits = |i: usize| t[i..].iter().take_while(|c| c.is_ascii_digit()).count();
+        let mut i = usize::from(t.first() == Some(&b'-'));
+        match t.get(i) {
+            Some(b'0') => i += 1,
+            Some(b'1'..=b'9') => i += digits(i),
+            _ => return false,
+        }
+        if t.get(i) == Some(&b'.') {
+            let n = digits(i + 1);
+            if n == 0 {
+                return false;
+            }
+            i += 1 + n;
+        }
+        if matches!(t.get(i), Some(b'e' | b'E')) {
+            i += 1;
+            if matches!(t.get(i), Some(b'+' | b'-')) {
+                i += 1;
+            }
+            let n = digits(i);
+            if n == 0 {
+                return false;
+            }
+            i += n;
+        }
+        i == t.len()
     }
 }
 
@@ -871,6 +1072,280 @@ mod tests {
             ),
             Cover::Partial
         );
+    }
+
+    /// Random rings, open and closed, in either direction, with holes that
+    /// leave the envelope and enough segments for several bands. Where
+    /// `cover` says a rectangle is inside or outside, every point of it
+    /// agrees.
+    #[test]
+    fn cover_agrees_with_points() {
+        let mut s = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = move |n: u64| {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            (s % n) as i64
+        };
+        let mut out = Vec::new();
+        let (mut decided, mut open) = (0, 0);
+        for case in 0..400 {
+            let mut rings = Vec::new();
+            for k in 0..1 + next(3) {
+                let inner = k > 0 && next(2) == 0;
+                let n = 3 + next(if case % 3 == 0 { 40 } else { 6 });
+                let dy = if inner { -next(30) as i32 } else { 0 };
+                let mut pts: Vec<(i32, i32)> = (0..n)
+                    .map(|_| (next(41) as i32, next(41) as i32 + dy))
+                    .collect();
+                if next(3) > 0 {
+                    pts.push(pts[0]);
+                } else {
+                    open += 1;
+                }
+                rings.push(Ring { inner, pts });
+            }
+            let Ok(p) = Polygon::new(rings) else {
+                continue;
+            };
+            for x in -3..45 {
+                for y in -33..45 {
+                    assert_eq!(p.contains(x, y), brute(&p, x, y), "case {case}: {x} {y}");
+                }
+            }
+            let a = Area::Polygon(p);
+            for _ in 0..300 {
+                let (x0, y0) = (next(52) - 6, next(80) - 34);
+                let r = Rect {
+                    x0,
+                    y0,
+                    x1: x0 + next(14),
+                    y1: y0 + next(14),
+                };
+                let c = a.cover(&r, None, &mut out);
+                if c == Cover::Partial {
+                    continue;
+                }
+                decided += 1;
+                for x in r.x0..=r.x1 {
+                    for y in r.y0..=r.y1 {
+                        assert_eq!(
+                            a.contains(x as i32, y as i32),
+                            c == Cover::Inside,
+                            "case {case}: {r:?} is {c:?}, but not at {x} {y}"
+                        );
+                    }
+                }
+            }
+        }
+        assert!(decided > 10_000 && open > 100, "{decided} {open}");
+    }
+
+    /// Points on grids, decided by `osmium extract -s simple` 1.19.1 with
+    /// the polygon given: one bit per point, row by row from the south
+    /// west. The grids hold vertices and points on edges. The cases are an
+    /// open GeoJSON ring, an edge wider than 2³¹ units, and holes that
+    /// reach below the envelope by more and by less than one band.
+    #[test]
+    fn points_as_osmium_decides() {
+        #[allow(clippy::type_complexity)]
+        let cases: &[(&str, bool, (i32, i32, i32, i32, i32, i32), &str)] = &[
+        // square_hole: 218 of 625 points
+        (
+            "t\n1\n 0 0\n 1 0\n 1 1\n 0 1\nEND\n!2\n 0.25 0.25\n 0.25 0.75\n 0.75 0.75\n 0.75 0.25\nEND\nEND\n",
+            false,
+            (-2500000, -2500000, 625000, 625000, 25, 25),
+            "00000000000000000000000000ffff01feff03fcff07f8ff0ff0011fe0033ec0077c800ff8001ff0013ee0037cc007f8800ff0ff1fe0ff3fc0ff7f80ffff0001000100000000000000000000000000",
+        ),
+        // open_diagonal: 274 of 625 points
+        (
+            "{\"type\":\"Polygon\",\"coordinates\":[[[0,0],[1,0],[1,1],[0.5,1]]]}",
+            true,
+            (-2500000, -2500000, 625000, 625000, 25, 25),
+            "00000000000000000000000000ffff01feff03fcff07f8ff0ff0ff1fe0ff3fc0ff7f80ffff00ffff01feff03fcff07f8ff0ff0ff1fe0ff3fc0ff7f80ffff0000010100000000000000000000000000",
+        ),
+        // open_ends_inside: 202 of 625 points
+        (
+            "{\"type\":\"Polygon\",\"coordinates\":[[[0.5,0],[1,1],[0,1],[0,0.5]]]}",
+            true,
+            (-2500000, -2500000, 625000, 625000, 25, 25),
+            "00000000000000000000000000ff0100fe0300fc0f00f81f00f07f00e0ff00c0ff0380ff0700ff1f00fe3f00fcff00f8ff01f0ff07e0ff0fc0ff3f80ff7f0001000100000000000000000000000000",
+        ),
+        // wide_edge: 597 of 2009 points
+        (
+            "wide\n1\n -179 38\n 179 42\n -111.5 45\nEND\nEND\n",
+            false,
+            (-1800000000, 360000000, 75000000, 2500000, 49, 41),
+            "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000001c0000000000f80100000000e01f00000000c0ff0100000080ff1f00000000feff01000000fcff1f000000f8ffff010000e0ffff0f0000c0ffffff000080ffffff0f0000ffffffff0000fcffffff0f00f8ffffffff00f0ffffffff0fc0ffffffffff80ffffffff3f00ffffffff0f00fcffffff0300f8ffff7f0000f0ffff1f0000c0ffff07000080ffff01000000ff7f00000000fc0f00000000f80300000000f0000000000000000000000000000000000000000000000000000000000000000000000000",
+        ),
+        // hole_band_below: 274 of 625 points
+        (
+            "h\n1\n 0 0\n 1 0\n 1 1\n 0 1\nEND\n!2\n 0.25 0.5\n 0.5 -1.25\n 0.75 0.5\nEND\nEND\n",
+            false,
+            (-2500000, -2500000, 625000, 625000, 25, 25),
+            "00000000000000000000000000ffff01feff03fcff07f8ff0ff0ff1fe0ff3fc0ff7f80ffff00ffff01feff03fcff07f8ff0ff0ff1fe0ff3fc0ff7f80ffff0001000100000000000000000000000000",
+        ),
+        // hole_part_band_below: 230 of 625 points
+        (
+            "h\n1\n 0 0\n 1 0\n 1 1\n 0 1\nEND\n!2\n 0.25 0.5\n 0.5 -0.5\n 0.75 0.5\nEND\nEND\n",
+            false,
+            (-2500000, -2500000, 625000, 625000, 25, 25),
+            "000000000000000000000000007ffc017ef003fce007f8c10ff0831fe0033ec0077c800ff800ffff01feff03fcff07f8ff0ff0ff1fe0ff3fc0ff7f80ffff0001000100000000000000000000000000",
+        ),
+        // bands_hole_below: 797 of 1681 points
+        (
+            "c\n1\n 1.0000000 0.5000000\n 0.9938442 0.5782172\n 0.9755283 0.6545085\n 0.9455033 0.7269952\n 0.9045085 0.7938926\n 0.8535534 0.8535534\n 0.7938926 0.9045085\n 0.7269952 0.9455033\n 0.6545085 0.9755283\n 0.5782172 0.9938442\n 0.5000000 1.0000000\n 0.4217828 0.9938442\n 0.3454915 0.9755283\n 0.2730048 0.9455033\n 0.2061074 0.9045085\n 0.1464466 0.8535534\n 0.0954915 0.7938926\n 0.0544967 0.7269952\n 0.0244717 0.6545085\n 0.0061558 0.5782172\n 0.0000000 0.5000000\n 0.0061558 0.4217828\n 0.0244717 0.3454915\n 0.0544967 0.2730048\n 0.0954915 0.2061074\n 0.1464466 0.1464466\n 0.2061074 0.0954915\n 0.2730048 0.0544967\n 0.3454915 0.0244717\n 0.4217828 0.0061558\n 0.5000000 0.0000000\n 0.5782172 0.0061558\n 0.6545085 0.0244717\n 0.7269952 0.0544967\n 0.7938926 0.0954915\n 0.8535534 0.1464466\n 0.9045085 0.2061074\n 0.9455033 0.2730048\n 0.9755283 0.3454915\n 0.9938442 0.4217828\nEND\n!2\n 0.4 0.6\n 0.5 -0.3\n 0.6 0.6\nEND\nEND\n",
+            false,
+            (-1250000, -1250000, 312500, 312500, 41, 41),
+            "000000000000000000000000000000000000000000000001000000f07f000000f8ff030000fcff1f0000fcff7f0000fcffff0100fcffff0700fcffff1f00f8ffff3f00f8ffffff00f0ffffff01f0ffffff07e0ffffff0fc0ffffff1f80ffffff3f00ffffff7f00ffffffff01fcffffff01f8ffffff03f0ffffff07e0ffffff0fc0ffffff1f00ffffff1f00feffff3f00f8ffff3f00f0ffff7f00c0ffff7f0000ffff7f0000fcff7f0000f0ff7f000080ff3f000000fc1f00000000010000000000000000000000000000000000000000000000",
+        ),
+        // bands_hole_part_below: 718 of 1681 points
+        (
+            "c\n1\n 1.0000000 0.5000000\n 0.9938442 0.5782172\n 0.9755283 0.6545085\n 0.9455033 0.7269952\n 0.9045085 0.7938926\n 0.8535534 0.8535534\n 0.7938926 0.9045085\n 0.7269952 0.9455033\n 0.6545085 0.9755283\n 0.5782172 0.9938442\n 0.5000000 1.0000000\n 0.4217828 0.9938442\n 0.3454915 0.9755283\n 0.2730048 0.9455033\n 0.2061074 0.9045085\n 0.1464466 0.8535534\n 0.0954915 0.7938926\n 0.0544967 0.7269952\n 0.0244717 0.6545085\n 0.0061558 0.5782172\n 0.0000000 0.5000000\n 0.0061558 0.4217828\n 0.0244717 0.3454915\n 0.0544967 0.2730048\n 0.0954915 0.2061074\n 0.1464466 0.1464466\n 0.2061074 0.0954915\n 0.2730048 0.0544967\n 0.3454915 0.0244717\n 0.4217828 0.0061558\n 0.5000000 0.0000000\n 0.5782172 0.0061558\n 0.6545085 0.0244717\n 0.7269952 0.0544967\n 0.7938926 0.0954915\n 0.8535534 0.1464466\n 0.9045085 0.2061074\n 0.9455033 0.2730048\n 0.9755283 0.3454915\n 0.9938442 0.4217828\nEND\n!2\n 0.4 0.6\n 0.5 -0.2\n 0.6 0.6\nEND\nEND\n",
+            false,
+            (-1250000, -1250000, 312500, 312500, 41, 41),
+            "000000000000000000000000000000000000000000000001000000f07d000000f8f1030000fce31f0000fcc77f0000fc8fff0100fc1fff0700fc3ffe1f00f87ffc3f00f8fff8ff00f0ffe0ff01f0ffc1ff07e0ff83ff0fc0ff07ff1f80ff0ffe3f00ff1ffc7f00ff3ff8ff01fc7ff0ff01f87fc0ff03f0ff80ff07e0ffffff0fc0ffffff1f00ffffff1f00feffff3f00f8ffff3f00f0ffff7f00c0ffff7f0000ffff7f0000fcff7f0000f0ff7f000080ff3f000000fc1f00000000010000000000000000000000000000000000000000000000",
+        ),
+        ];
+        for (text, geojson, (x0, y0, sx, sy, nx, ny), bits) in cases {
+            let p = if *geojson {
+                Polygon::from_geojson(text).unwrap()
+            } else {
+                Polygon::from_poly(text).unwrap()
+            };
+            let bits: Vec<u8> = (0..bits.len() / 2)
+                .map(|i| u8::from_str_radix(&bits[2 * i..2 * i + 2], 16).unwrap())
+                .collect();
+            let mut differ = Vec::new();
+            for j in 0..*ny {
+                for i in 0..*nx {
+                    let k = (j * nx + i) as usize;
+                    let want = bits[k / 8] >> (k % 8) & 1 == 1;
+                    let (x, y) = (x0 + i * sx, y0 + j * sy);
+                    if p.contains(x, y) != want {
+                        differ.push((x, y, want));
+                    }
+                }
+            }
+            assert!(differ.is_empty(), "{text:?}: {differ:?}");
+        }
+    }
+
+    /// An edge wider than 2³¹ units, 214.7°, crosses rectangles too.
+    #[test]
+    fn long_edges_meet_rectangles() {
+        let p = Polygon::from_poly("wide\n1\n -179 38\n 179 42\n -111.5 45\nEND\nEND\n").unwrap();
+        let a = Area::Polygon(p);
+        let mut out = Vec::new();
+        // The long edge runs through (0, 40); the area lies north of it.
+        for x in [-1_000_000_000i64, 0, 1_000_000_000] {
+            let y = 380_000_000 + (x + 1_790_000_000) * 40_000_000 / 3_580_000_000;
+            let r = Rect {
+                x0: x - 1_000,
+                y0: y - 1_000,
+                x1: x + 1_000,
+                y1: y + 1_000,
+            };
+            assert_eq!(a.cover(&r, None, &mut out), Cover::Partial, "{x}");
+            assert!(a.contains(x as i32, y as i32 + 1_000));
+            assert!(!a.contains(x as i32, y as i32 - 1_000));
+        }
+    }
+
+    #[test]
+    fn bbox_as_osmium_reads_it() {
+        // 40.75629125 × 10⁷ is 407562912.49999994 in floating point.
+        let b = parse_bbox("-111.90,40.75,-111.88,40.75629125").unwrap();
+        assert_eq!(
+            (b.min_lon, b.min_lat, b.max_lon, b.max_lat),
+            (-1_119_000_000, 407_500_000, -1_118_800_000, 407_562_913)
+        );
+        // Corners in either order.
+        assert_eq!(
+            parse_bbox("-111.88,40.77,-111.90,40.75").unwrap(),
+            parse_bbox("-111.90,40.75,-111.88,40.77").unwrap()
+        );
+        // A corner out of range is left out.
+        let b = parse_bbox("-200,40.75,-111.88,40.77").unwrap();
+        assert_eq!(
+            (b.min_lon, b.min_lat, b.max_lon, b.max_lat),
+            (-1_118_800_000, 407_700_000, -1_118_800_000, 407_700_000)
+        );
+        for t in [
+            "-200,40,200,40",
+            "1,2,3",
+            "1,2,3,4,",
+            " 1,2,3,4",
+            "1,2,3,4x",
+        ] {
+            assert!(parse_bbox(t).is_err(), "{t}");
+        }
+        for (t, v) in [
+            ("0", 0),
+            ("-0.00000005", -1),
+            ("0.00000005", 1),
+            ("0.00000004999", 0),
+            ("180.000000049", 1_800_000_000),
+            ("1.5e1", 150_000_000),
+            ("1E-7", 1),
+            ("-.5", -5_000_000),
+            ("5.", 50_000_000),
+        ] {
+            assert_eq!(parse_coordinate(t).unwrap(), v, "{t}");
+        }
+        for t in [
+            "",
+            "-",
+            ".",
+            "+1",
+            "1x",
+            " 1",
+            "12345678901",
+            "1e",
+            "1e123456",
+            "300",
+        ] {
+            assert!(parse_coordinate(t).is_err(), "{t}");
+        }
+    }
+
+    /// Files that osmium reads and refuses, read and refused alike.
+    #[test]
+    fn readers_accept_what_osmium_accepts() {
+        let rings = "[[[0,0],[1,0],[1,1],[0,1],[0,0]]]";
+        let dir = std::env::temp_dir().join(format!("mosaic-polygon-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let bom = format!("\u{feff}{{\"type\":\"Polygon\",\"coordinates\":{rings}}}");
+        for name in ["a.geojson", "a.json", "a"] {
+            std::fs::write(dir.join(name), &bom).unwrap();
+            assert!(Polygon::read(&dir.join(name)).is_ok(), "{name}");
+        }
+        // The suffix .poly decides, whatever the file holds.
+        std::fs::write(dir.join("a.poly"), &bom).unwrap();
+        assert!(Polygon::read(&dir.join("a.poly")).is_err());
+        std::fs::remove_dir_all(&dir).ok();
+        let g =
+            |c: &str| Polygon::from_geojson(&format!(r#"{{"type":"Polygon","coordinates":{c}}}"#));
+        assert!(g(rings).is_ok());
+        assert!(g("[[[0,0,0],[1,0,0],[1,1,0]]]").is_err());
+        assert!(g("[[[0,0],[1,0],[1]]]").is_err());
+        for n in ["01", "+1", "1.", ".5", "1e", "-", "1e400"] {
+            assert!(g(&format!("[[[{n},0],[1,0],[1,1]]]")).is_err(), "{n}");
+        }
+        for n in ["-0", "0.5", "1e0", "1E+0", "-1.5e-1"] {
+            assert!(g(&format!("[[[{n},0],[1,0],[1,1]]]")).is_ok(), "{n}");
+        }
+        let tab = format!("{{\"type\":\"Polygon\",\"coordinates\":{rings},\"n\":\"a\tb\"}}");
+        assert!(Polygon::from_geojson(&tab).is_err());
+        // Of names given twice, the last counts.
+        let twice = format!(r#"{{"type":"Point","type":"Polygon","coordinates":{rings}}}"#);
+        assert!(Polygon::from_geojson(&twice).is_ok());
+        // END must be the whole line.
+        assert!(Polygon::from_poly("t\n1\n 0 0\n 1 0\n 1 1\n END\nEND\n").is_err());
+        assert!(Polygon::from_poly("t\n1\n 0 0\n 1 0\n 1 1\nEND\nEND \n").is_err());
+        // Only the first section needs a ring.
+        let p = Polygon::from_poly("a\n1\n 0 0\n 1 0\n 1 1\nEND\nEND\nb\nEND\n").unwrap();
+        assert_eq!(p.segment_count(), 3);
     }
 
     #[test]
