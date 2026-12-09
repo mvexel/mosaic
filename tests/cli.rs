@@ -48,7 +48,7 @@ fn version() {
     assert!(o.status.success());
     assert_eq!(
         String::from_utf8_lossy(&o.stdout).trim(),
-        format!("mosaic {}", env!("CARGO_PKG_VERSION"))
+        format!("mosaic {} (format 1.0)", env!("CARGO_PKG_VERSION"))
     );
 }
 

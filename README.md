@@ -36,8 +36,12 @@ on your `PATH`:
 ```bash
 tar xzf mosaic-0.1.0-x86_64-unknown-linux-gnu.tar.gz
 sudo install mosaic-0.1.0-x86_64-unknown-linux-gnu/mosaic /usr/local/bin/
-mosaic --version
+mosaic --version    # mosaic 0.1.0 (format 1.0)
 ```
+
+The tool and the file format are versioned apart. Mosaic 0.1.0 writes and
+reads format 1.0, which is frozen; later versions of the tool keep reading
+it.
 
 ### From source
 

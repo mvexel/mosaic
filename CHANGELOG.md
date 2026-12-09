@@ -7,7 +7,7 @@ change the command line. The file format has its own version
 
 ## [0.1.0] - 2026-12-09
 
-The first release. You can build a Mosaic file from an extract, keep it
+The first release. It writes and reads format 1.0. You can build a Mosaic file from an extract, keep it
 current from replication diffs, and extract or export PBFs from it, on
 Linux and macOS, for extracts up to the size of the United States or
 Europe.
@@ -50,7 +50,8 @@ Europe.
   bytes are, compare it with a PBF.
 - Any number of readers alongside one writer, coordinated through lock
   files (`MOSAIC_LOCK_DIR` when the data directory is read-only).
-- `--version`; developer and benchmark commands are hidden from the help.
+- `--version`, which names the format version too: `mosaic 0.1.0 (format
+  1.0)`. Developer and benchmark commands are hidden from the help.
 
 ### Hardening
 

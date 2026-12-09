@@ -47,10 +47,14 @@ use clap::{Parser, Subcommand};
 use std::path::PathBuf;
 use std::time::Instant;
 
+/// The tool's version and the file format version it reads and writes.
+/// They are numbered apart: the format is specified in docs/format.md.
+const VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), " (format 1.0)");
+
 #[derive(Parser)]
 #[command(
     name = "mosaic",
-    version,
+    version = VERSION,
     about = "OpenStreetMap data stored by place, with inline geometry, kept current in place",
     long_about = "OpenStreetMap data stored by place, with inline geometry, kept current in place.\n\nBuild a file from a PBF, keep it current with `update` or `apply`, and \
 write areas or the whole of it back to PBF with `extract` and `export`."
@@ -932,4 +936,15 @@ fn stats(store: &store::Store) -> Result<()> {
         None => println!("readers: none"),
     }
     store.finish_read()
+}
+
+#[cfg(test)]
+mod version_tests {
+    /// The format version in `--version` is written out for `concat!`;
+    /// it must follow the superblock's.
+    #[test]
+    fn version_names_the_format() {
+        let fmt = format!("(format {}.{})", crate::store::MAJOR, crate::store::MINOR);
+        assert!(super::VERSION.ends_with(&fmt), "{}", super::VERSION);
+    }
 }
