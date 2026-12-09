@@ -12,7 +12,8 @@
 # replaced), or the new ones in a file that passes `verify` (the build had
 # finished, or was stopped after its superblock reached the file). No
 # scratch file may be left behind, and a file that does not open must be
-# replaced by the next build.
+# replaced by the next build. The output's temporary file, which kill -9
+# leaves before the first commit, is counted and removed.
 set -uo pipefail
 M=$1; IN=$2; OLD=$3; W=$4; POINTS=${5:-20}
 mkdir -p "$W"
@@ -31,6 +32,14 @@ judge() {
   local left
   left=$(find "$W" -name 'mosaic-*.tmp' | wc -l)
   [ "$left" -eq 0 ] || { no "$what: $left scratch files left"; find "$W" -name 'mosaic-*.tmp' -delete; }
+  # A build writes the output under a temporary name and renames it at its
+  # first commit. kill -9 before that leaves the temporary file, which the
+  # next build of the same PID removes. It is counted and removed here.
+  left=$(find "$W" -name 'out.mosaic.*.tmp' | wc -l)
+  if [ "$left" -gt 0 ]; then
+    seen[temporary-left]=$((${seen[temporary-left]:-0} + 1))
+    find "$W" -name 'out.mosaic.*.tmp' -delete
+  fi
   local d
   d=$(dig "$W/out.mosaic")
   if [ -z "$d" ]; then
