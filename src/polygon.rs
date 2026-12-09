@@ -1221,7 +1221,8 @@ mod tests {
                 for i in 0..*nx {
                     let k = (j * nx + i) as usize;
                     let want = bits[k / 8] >> (k % 8) & 1 == 1;
-                    let (x, y) = (x0 + i * sx, y0 + j * sy);
+                    // i * sx passes 2^31 in the grid of the wide edge.
+                    let (x, y) = ((*x0 as i64 + i as i64 * *sx as i64) as i32, y0 + j * sy);
                     if p.contains(x, y) != want {
                         differ.push((x, y, want));
                     }
