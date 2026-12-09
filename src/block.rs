@@ -1045,8 +1045,7 @@ impl Decoder {
                     };
                     dstc.reserve(nrefs);
                     let mut p = 0i64;
-                    for i in base..base + n {
-                        let s = dst.w_ref[i];
+                    for &s in &dst.w_ref[base..base + n] {
                         let closed = s.len >> 31 != 0;
                         let len = (s.len & 0x7fff_ffff) as usize;
                         let stored = len - (closed && len > 0) as usize;
