@@ -118,9 +118,9 @@ in `MOSAIC_LOCK_DIR` when that directory is not writable.
 ## Requirements and limits
 
 - Linux or macOS.
-- Memory for a build grows with the extract: about 16 GiB for the United
-  States, a few GiB for a country of Europe's size. Updates, extracts and
-  exports need far less.
+- Memory for a build grows with the extract: about 2 GiB for Utah, about
+  16 GiB for the United States. Updates, extracts and exports need far
+  less.
 - Disk: the file is about 1.6 times the PBF, and a build needs about as
   much again for scratch files (`--tmp DIR` puts them elsewhere).
 - The whole planet is not supported yet: its build needs about 80 GiB of
