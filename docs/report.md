@@ -227,6 +227,151 @@ writing of the output: 14.4 of the 15.7 seconds of the county extract go
 to sorting the elements by ID and encoding the PBF, on fewer threads than
 osmium uses for the same job. Selecting the blocks takes 1.3 s.
 
+### Polygons and strategies
+
+`mosaic extract` also takes a polygon, in osmium's `.poly` format or as
+GeoJSON, and the three strategies of `osmium extract`: `simple`,
+`complete_ways` and `smart`, with their `-S` options (`relations` for
+`complete_ways`; `types`, `complete-partial-relations` and `tags` for
+`smart`). A point is in a polygon by osmium's
+own test, in integer coordinates: a vertex is inside, and a point on an
+edge is inside or not by the direction of the edge, as in osmium. A tile is
+read only if its area, extended one tile width east and north, meets the
+polygon; a tile wholly inside needs no test per point.
+
+osmium's `simple` strategy looks at the first node or way member of a
+relation only, and keeps the relation if that member is in the extract.
+The first version of the extract kept a relation if any member was; it
+wrote 58 relations too many on Salt Lake City. It now follows osmium.
+
+A review found more differences. Each is fixed and has a test:
+
+- An edge wider than 2³¹ units, 214.7°, overflowed the test of an edge
+  against a tile, and the tiles it crosses were skipped. A triangle with
+  such an edge lost 12.8 million nodes on Utah.
+- osmium does not close an open GeoJSON ring. Its point test then changes
+  at the envelope and along the lines west from the two ends of the ring.
+  The tile pruning took the segments alone as the boundary and skipped
+  tiles across those lines: 6,113 nodes on a Salt Lake City square.
+- osmium keeps the segments in bands of latitude, and a segment that starts
+  one band or more below the envelope falls in no band. osmium ignores a
+  hole that reaches that far below; mosaic cut it out.
+- `--bbox` went through floating point and moved an edge by one unit when
+  its eighth decimal is 5, in about 6% of such values. It is now read in
+  exact decimals as osmium reads it, with the corners in either order and
+  a corner out of range left out.
+- `complete-partial-relations` takes osmium's reading of a number: with
+  anything after the number, as in `50%`, the value is 0, which means 100.
+  `complete_ways` takes `-S relations=false`. Unknown options are ignored
+  with a warning, as in osmium.
+
+The polygon readers also follow osmium on file suffixes, a byte order
+mark, positions of three numbers, the JSON number grammar and `END` lines.
+A unit test holds points on grids as `osmium extract` 1.19.1 decided them,
+for an open ring, a wide edge and holes below the envelope. Another checks
+the tile pruning against every point of random rectangles over random
+open and closed rings.
+
+Every row below was compared with `osmium extract` on the same area and
+strategy, and `osmium diff -q` found the two identical. The polygons:
+`bay` is four counties around San Francisco Bay with a hole over San
+José, written as `.poly` and as GeoJSON; `la` and `la8` are star-shaped
+polygons with a hole and a second outer ring, about 1,300 vertices each,
+whose boundary runs through 750 nodes: as vertices, as midpoints of edges,
+and on horizontal and vertical edges. Changing the edge rule from `<` to
+`<=` made 442 elements differ on such a polygon in Utah, so the
+comparison sees the boundary.
+
+After the review fixes every row was run again: identical to osmium, with
+the same bytes read. The last rows of each table are new, from `la_open`
+on for California and from `open` on for the United States.
+`la_open` is the box of `la` as a GeoJSON ring left open, its missing edge
+a diagonal; `la_hole` is that box with a hole that reaches 0.25° below it;
+`ca_wide` is a thin triangle with an edge across 358° of longitude;
+`bbox8` is a box whose edges have 5 as their eighth decimal. On the
+United States, `open` and `hole` are the Salt Lake City square of the
+review as an open GeoJSON ring and with a hole that reaches below it.
+
+California, a 2,203.6 MiB file:
+
+| Area | Strategy | Nodes | Read | Share | mosaic | osmium |
+|------|----------|------:|-----:|------:|-------:|-------:|
+| City box | simple | 2,207,568 | 35.0 MiB | 1.59% | 3.0 s | 23.3 s |
+| City box | complete_ways | 2,215,601 | 39.2 MiB | 1.78% | 3.1 s | 42.3 s |
+| City box | smart | 2,220,565 | 40.5 MiB | 1.84% | 3.3 s | 45.0 s |
+| County box | simple | 47,554,880 | 541.2 MiB | 24.56% | 43.2 s | 44.6 s |
+| County box | complete_ways | 47,608,236 | 557.3 MiB | 25.29% | 52.4 s | 75.7 s |
+| County box | smart | 47,634,987 | 562.3 MiB | 25.52% | 54.7 s | 85.9 s |
+| Region box | simple | 67,089,444 | 880.4 MiB | 39.95% | 56.9 s | 33.8 s |
+| Region box | complete_ways | 67,193,718 | 894.5 MiB | 40.59% | 48.1 s | 51.7 s |
+| Region box | smart | 67,223,319 | 897.6 MiB | 40.73% | 69.0 s | 83.1 s |
+| `bay`, .poly and GeoJSON | simple | 19,539,251 | 257.1 MiB | 11.67% | 23.2 s | 36.5 s |
+| `bay`, .poly and GeoJSON | complete_ways | 19,620,158 | 272.5 MiB | 12.37% | 24.3 s | 63.4 s |
+| `bay`, .poly and GeoJSON | smart | 19,644,537 | 276.4 MiB | 12.54% | 20.5 s | 89.1 s |
+| `la`, .poly and GeoJSON | simple | 2,498,143 | 77.8 MiB | 3.53% | 3.7 s | 25.9 s |
+| `la`, .poly and GeoJSON | complete_ways | 2,841,301 | 114.7 MiB | 5.20% | 5.8 s | 41.1 s |
+| `la`, .poly and GeoJSON | smart | 2,847,462 | 120.6 MiB | 5.47% | 5.5 s | 57.9 s |
+| `la8` | simple | 2,168,556 | 76.1 MiB | 3.45% | 4.6 s | 25.0 s |
+| `la8` | complete_ways | 2,505,306 | 111.8 MiB | 5.07% | 5.7 s | 52.8 s |
+| `la8` | smart | 2,511,879 | 118.2 MiB | 5.37% | 6.5 s | 66.8 s |
+| County box | smart, types=any | 47,971,933 | 789.4 MiB | 35.82% | 66.6 s | 96.3 s |
+| County box | smart, types=multipolygon,boundary,route | 47,943,066 | 777.3 MiB | 35.27% | 61.8 s | 102.4 s |
+| County box | smart, complete-partial-relations=60 | 47,688,231 | 599.8 MiB | 27.22% | 54.1 s | 81.7 s |
+| County box | smart, tags=name | 47,616,578 | 558.4 MiB | 25.34% | 49.6 s | 65.6 s |
+| `bay` GeoJSON | smart, types=any | 19,971,602 | 466.8 MiB | 21.18% | 22.5 s | 66.3 s |
+| `bay` GeoJSON | smart, types=multipolygon,boundary,route | 19,963,002 | 462.9 MiB | 21.01% | 23.8 s | 62.8 s |
+| `bay` GeoJSON | smart, complete-partial-relations=60 | 19,671,195 | 293.3 MiB | 13.31% | 19.2 s | 54.0 s |
+| `bay` GeoJSON | smart, tags=name | 19,623,384 | 273.3 MiB | 12.40% | 16.0 s | 52.6 s |
+| `la_open` | simple | 7,416,176 | 98.1 MiB | 4.45% | 3.5 s | 7.2 s |
+| `la_open` | complete_ways | 7,450,022 | 115.9 MiB | 5.26% | 3.6 s | 13.0 s |
+| `la_open` | smart | 7,450,919 | 117.0 MiB | 5.31% | 3.6 s | 16.8 s |
+| `la_hole` | simple | 7,416,178 | 98.1 MiB | 4.45% | 3.5 s | 7.4 s |
+| `la_hole` | complete_ways | 7,450,022 | 115.9 MiB | 5.26% | 3.6 s | 13.3 s |
+| `la_hole` | smart | 7,450,919 | 117.0 MiB | 5.31% | 3.6 s | 16.8 s |
+| `ca_wide` | simple | 23,311,324 | 292.0 MiB | 13.25% | 11.7 s | 9.8 s |
+| `ca_wide` | complete_ways | 23,422,868 | 319.1 MiB | 14.48% | 11.9 s | 15.6 s |
+| `ca_wide` | smart | 23,479,829 | 325.7 MiB | 14.78% | 11.8 s | 19.2 s |
+| `bbox8` | simple | 135,013 | 8.8 MiB | 0.40% | 0.17 s | 6.5 s |
+| `bbox8` | complete_ways | 139,444 | 10.6 MiB | 0.48% | 0.18 s | 11.8 s |
+| `bbox8` | smart | 139,550 | 10.7 MiB | 0.49% | 0.17 s | 15.4 s |
+| County box | complete_ways, relations=false | 47,608,236 | 536.5 MiB | 24.35% | 17.9 s | 18.9 s |
+| `la` | complete_ways, relations=false | 2,841,301 | 106.4 MiB | 4.83% | 2.1 s | 13.2 s |
+| `bay` GeoJSON | smart, complete-partial-relations=50% | 19,644,537 | 276.4 MiB | 12.54% | 6.5 s | 18.9 s |
+
+The United States, a 21,499.9 MiB file, with the state polygons that cut
+the state extracts:
+
+| Area | Strategy | Nodes | Read | Share | mosaic | osmium |
+|------|----------|------:|-----:|------:|-------:|-------:|
+| utah.poly | simple | 26,190,026 | 310.5 MiB | 1.44% | 11.3 s | 104.8 s |
+| utah.poly | complete_ways | 26,329,210 | 325.5 MiB | 1.51% | 8.6 s | 130.2 s |
+| utah.poly | smart | 26,427,568 | 333.9 MiB | 1.55% | 6.9 s | 130.7 s |
+| california.poly | simple | 168,118,221 | 2,075.3 MiB | 9.65% | 44.5 s | 73.9 s |
+| california.poly | complete_ways | 168,269,668 | 2,096.6 MiB | 9.75% | 75.1 s | 192.4 s |
+| california.poly | smart | 168,320,229 | 2,104.6 MiB | 9.79% | 47.0 s | 148.3 s |
+| utah.poly | smart, types=any, complete-partial-relations=50 | 26,954,103 | 515.7 MiB | 2.40% | 6.2 s | 127.7 s |
+| `open` | complete_ways | 2,542,716 | 43.8 MiB | 0.20% | 1.1 s | 87.4 s |
+| `open` | smart | 2,543,448 | 45.8 MiB | 0.21% | 1.1 s | 128.2 s |
+| `hole` | complete_ways | 2,542,716 | 43.8 MiB | 0.20% | 1.1 s | 96.8 s |
+| `hole` | smart | 2,543,448 | 45.8 MiB | 0.21% | 1.1 s | 127.8 s |
+| utah.poly | complete_ways, relations=false | 26,329,210 | 304.4 MiB | 1.42% | 7.0 s | 114.9 s |
+
+osmium reads the whole PBF in every pass: once for `simple`, twice for
+`complete_ways`, three times for `smart`: 12.8 GiB a pass for the United
+States. mosaic reads the blocks over the area, then the blocks of the
+nodes outside it that selected ways use, the way members of completed
+relations and the parent relations. `smart` adds 0.4 to 6% to what
+`complete_ways` reads with the default types, the least on the largest
+areas; with `types=any` it adds the members of every route and boundary
+that reaches into the area.
+
+The times were taken on a shared machine with a load average between 5 and
+39 from other work, so they vary by a factor of two from run to run; the
+bytes read do not. mosaic's peak memory follows the output: 0.3 to 0.5 GiB
+for the small areas, 2.9 to 3.8 GiB for the large California boxes and
+5.9 GiB for California cut from the United States, against 2.0 to 4.1 GiB
+for osmium.
+
 **Verdict: pass.**
 
 ## 4. Updates in place

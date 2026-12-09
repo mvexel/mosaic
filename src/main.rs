@@ -15,6 +15,8 @@ mod envelope;
 #[cfg(test)]
 mod export_tests;
 mod extract;
+#[cfg(test)]
+mod extract_tests;
 mod lock;
 #[cfg(test)]
 mod lock_tests;
@@ -24,6 +26,7 @@ mod nodeidx;
 mod osc;
 mod pbf;
 mod pbfwrite;
+mod polygon;
 mod regional;
 mod rings;
 mod scan;
@@ -107,13 +110,30 @@ enum Cmd {
         #[arg(long, default_value = "zlib")]
         compression: String,
     },
-    /// Extract a bounding box to a PBF (osmium's complete_ways rule).
+    /// Extract a box or a polygon to a PBF, by one of osmium's strategies.
     Extract {
         file: PathBuf,
         output: PathBuf,
-        /// min_lon,min_lat,max_lon,max_lat in degrees
-        #[arg(long, allow_hyphen_values = true)]
-        bbox: String,
+        /// Two corners in degrees, LONG1,LAT1,LONG2,LAT2, read as osmium
+        /// reads them.
+        #[arg(
+            short = 'b',
+            long,
+            allow_hyphen_values = true,
+            conflicts_with = "polygon"
+        )]
+        bbox: Option<String>,
+        /// Polygon file: osmium's .poly format, or GeoJSON (Polygon,
+        /// MultiPolygon, Feature or the first feature of a collection).
+        #[arg(short = 'p', long, required_unless_present = "bbox")]
+        polygon: Option<PathBuf>,
+        /// simple, complete_ways or smart, as in osmium extract.
+        #[arg(short = 's', long, default_value = "complete_ways")]
+        strategy: String,
+        /// Strategy option, key=value (complete_ways: relations; smart:
+        /// types, complete-partial-relations, tags).
+        #[arg(short = 'S', long = "option")]
+        options: Vec<String>,
         #[arg(long)]
         tmp: Option<PathBuf>,
     },
@@ -512,27 +532,47 @@ fn main() -> Result<()> {
             file,
             output,
             bbox,
+            polygon,
+            strategy,
+            options,
             tmp,
         } => {
-            let bbox = parse_bbox(&bbox)?;
+            let area = match (bbox, polygon) {
+                (Some(b), _) => polygon::Area::Box(polygon::parse_bbox(&b)?),
+                (None, Some(p)) => {
+                    let poly = polygon::Polygon::read(&p)?;
+                    let e = poly.envelope();
+                    println!(
+                        "polygon: {} segments, envelope {:.7},{:.7},{:.7},{:.7}",
+                        poly.segment_count(),
+                        e.min_lon as f64 / 1e7,
+                        e.min_lat as f64 / 1e7,
+                        e.max_lon as f64 / 1e7,
+                        e.max_lat as f64 / 1e7
+                    );
+                    polygon::Area::Polygon(poly)
+                }
+                (None, None) => bail!("give --bbox or --polygon"),
+            };
+            let strategy = extract::Strategy::parse(&strategy, &options)?;
             let cpu0 = util::cpu_seconds();
             let t0 = Instant::now();
             let mut store = store::Store::open(&file, false)?;
             let t_open = t0.elapsed().as_secs_f64();
             let header = pbfwrite::PbfHeader {
-                bbox: Some(bbox),
+                bbox: Some(area.envelope()),
                 ..pbfwrite::PbfHeader::of(&store.sb)
             };
             let sink = pbfwrite::PbfSink::new(&tmp_dir(tmp, &output), header)?;
-            let st = extract::extract(&mut store, &bbox, &sink)?;
+            let st = extract::extract(&mut store, &area, &strategy, &sink)?;
             store.finish_read()?;
             let t_select = t0.elapsed().as_secs_f64();
             let counts = sink.finish(&output)?;
             println!("{st:#?}");
             println!("wrote {counts:?} elements");
-            let read = st.bytes_read + st.node_bytes_read + st.parent_bytes_read;
+            let read = st.bytes_total();
             println!(
-                "read {:.1} MiB of {:.1} MiB ({:.2}%), output {:.1} MiB; the blocks of the tiles over the box hold {:.1} MiB",
+                "read {:.1} MiB of {:.1} MiB ({:.2}%), output {:.1} MiB; the blocks of the tiles over the area hold {:.1} MiB",
                 util::mib(read),
                 util::mib(store.file_len()),
                 100.0 * read as f64 / store.file_len() as f64,
@@ -540,11 +580,12 @@ fn main() -> Result<()> {
                 util::mib(st.bytes_candidates)
             );
             println!(
-                "extract: open {t_open:.2} s, select {:.2} s, write {:.2} s; {:.2} s cpu, peak RSS {:.0} MiB",
+                "extract: open {t_open:.2} s, select {:.2} s, write {:.2} s; {:.2} s cpu, peak RSS {:.0} MiB; strategy {}",
                 t_select - t_open,
                 t0.elapsed().as_secs_f64() - t_select,
                 util::cpu_seconds() - cpu0,
-                util::peak_rss_mib()
+                util::peak_rss_mib(),
+                strategy.name()
             );
         }
         Cmd::Apply {
