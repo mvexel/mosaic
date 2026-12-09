@@ -1359,7 +1359,7 @@ mod tests {
     #[test]
     fn damaged_blocks_are_errors() {
         use crate::util::fuzz::{mutate, no_panic, Rng};
-        let dir = std::env::temp_dir().join(format!("mosaic-fuzz-block-{}", std::process::id()));
+        let dir = crate::util::TestDir::new(format!("mosaic-fuzz-block-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let p = dir.join("f.mosaic");
         std::fs::copy(

@@ -18,7 +18,7 @@ use crate::store::{Store, INCOMPAT_NO_METADATA};
 use crate::tile::BBox;
 use osmpbf::{BlobDecode, BlobReader, Element, ElementReader, RelMemberType};
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 struct Rng(u64);
 
@@ -34,8 +34,8 @@ impl Rng {
     }
 }
 
-fn scratch(name: &str) -> PathBuf {
-    let d = std::env::temp_dir().join(format!("mosaic-export-{name}-{}", std::process::id()));
+fn scratch(name: &str) -> crate::util::TestDir {
+    let d = crate::util::TestDir::new(format!("mosaic-export-{name}-{}", std::process::id()));
     std::fs::create_dir_all(&d).unwrap();
     d
 }

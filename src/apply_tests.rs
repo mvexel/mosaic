@@ -366,7 +366,7 @@ fn run(seed: u64, rounds: usize, ops: usize, weight: u32) {
 }
 
 fn run_with(seed: u64, rounds: usize, ops: usize, weight: u32, meta: bool) {
-    let dir = std::env::temp_dir().join(format!("mosaic-apply-{}-{seed}", std::process::id()));
+    let dir = crate::util::TestDir::new(format!("mosaic-apply-{}-{seed}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("t.mosaic");
     let mut rng = Rng(seed * 2 + 1);
@@ -514,7 +514,7 @@ fn random_diffs_without_metadata() {
 fn verify_finds_damage() {
     use crate::store::{ref_key, NODE, REL, WAY};
     use crate::tile::Tile;
-    let dir = std::env::temp_dir().join(format!("mosaic-damage-{}", std::process::id()));
+    let dir = crate::util::TestDir::new(format!("mosaic-damage-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("t.mosaic");
     let mut rng = Rng(99);

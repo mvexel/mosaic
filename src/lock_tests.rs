@@ -8,8 +8,8 @@ use std::process::{Child, Command};
 use std::time::{Duration, Instant};
 use xxhash_rust::xxh3::xxh3_64;
 
-fn scratch(name: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("mosaic-lock-{name}-{}", std::process::id()));
+fn scratch(name: &str) -> crate::util::TestDir {
+    let dir = crate::util::TestDir::new(format!("mosaic-lock-{name}-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     dir
 }

@@ -669,7 +669,7 @@ mod tests {
                 ..Default::default()
             },
         ];
-        let dir = std::env::temp_dir().join(format!("mosaic-osc-{}", std::process::id()));
+        let dir = crate::util::TestDir::new(format!("mosaic-osc-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let p = dir.join("t.osc");
         let mut f = File::create(&p).unwrap();
@@ -895,7 +895,7 @@ mod hostile {
         // The file of the review, and the same bomb spread over many
         // elements to stay within the limits of one: errors, read from a
         // file, without taking much memory.
-        let dir = std::env::temp_dir().join(format!("mosaic-osc-parsed-{}", std::process::id()));
+        let dir = crate::util::TestDir::new(format!("mosaic-osc-parsed-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let p = dir.join("bomb.osc.gz");
         let mut body =
@@ -926,7 +926,7 @@ mod hostile {
     fn every_gzip_member_is_read() {
         let a = r#"<osmChange><create><node id="1" lon="1" lat="1"/></create>"#;
         let b = r#"<modify><node id="2" lon="2" lat="2"/></modify></osmChange>"#;
-        let dir = std::env::temp_dir().join(format!("mosaic-osc-members-{}", std::process::id()));
+        let dir = crate::util::TestDir::new(format!("mosaic-osc-members-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let p = dir.join("t.osc.gz");
         std::fs::write(&p, [gz(a.as_bytes()), gz(b.as_bytes())].concat()).unwrap();

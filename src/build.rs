@@ -1165,8 +1165,8 @@ mod tests {
     use crate::pbf::testpbf::*;
     use crate::scan::{digest_mosaic, digest_pbf};
 
-    fn scratch(name: &str) -> PathBuf {
-        let d = std::env::temp_dir().join(format!("mosaic-build-{name}-{}", std::process::id()));
+    fn scratch(name: &str) -> crate::util::TestDir {
+        let d = crate::util::TestDir::new(format!("mosaic-build-{name}-{}", std::process::id()));
         std::fs::create_dir_all(&d).unwrap();
         d
     }

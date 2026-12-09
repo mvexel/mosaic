@@ -357,7 +357,7 @@ mod tests {
     /// ID is found, in sparse chunks, dense chunks and across empty ones.
     #[test]
     fn lookup_sparse_and_dense() {
-        let dir = std::env::temp_dir().join(format!("mosaic-nodeidx-{}", std::process::id()));
+        let dir = crate::util::TestDir::new(format!("mosaic-nodeidx-{}", std::process::id()));
         let mut ids: Vec<i64> = Vec::new();
         // A full chunk and a dense partial one (bitmaps).
         ids.extend(0..70_000);
@@ -394,7 +394,7 @@ mod tests {
 
     #[test]
     fn empty_and_unsorted() {
-        let dir = std::env::temp_dir().join(format!("mosaic-nodeidx-e-{}", std::process::id()));
+        let dir = crate::util::TestDir::new(format!("mosaic-nodeidx-e-{}", std::process::id()));
         let idx = index_of(&dir, &[]);
         assert_eq!(idx.lookup(0), None);
         let mut w = NodeIndexWriter::create(&dir).unwrap();
@@ -414,7 +414,7 @@ mod tests {
     /// way near 2^62 made the build allocate 2^61 bytes and abort.
     #[test]
     fn very_large_ids() {
-        let dir = std::env::temp_dir().join(format!("mosaic-nodeidx-l-{}", std::process::id()));
+        let dir = crate::util::TestDir::new(format!("mosaic-nodeidx-l-{}", std::process::id()));
         let ids = [
             0,
             5,
@@ -449,7 +449,7 @@ mod tests {
     /// apart. Before, both wrote one file of a fixed name.
     #[test]
     fn two_writers_in_one_directory() {
-        let dir = std::env::temp_dir().join(format!("mosaic-nodeidx-2-{}", std::process::id()));
+        let dir = crate::util::TestDir::new(format!("mosaic-nodeidx-2-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let mut a = NodeIndexWriter::create(&dir).unwrap();
         let mut b = NodeIndexWriter::create(&dir).unwrap();

@@ -1815,7 +1815,7 @@ mod tests {
             "/tests/data/fixture-applied.mosaic"
         ))
         .unwrap();
-        let dir = std::env::temp_dir().join(format!("mosaic-fuzz-file-{}", std::process::id()));
+        let dir = crate::util::TestDir::new(format!("mosaic-fuzz-file-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let mut rng = Rng(0xf11e);
         for round in 0..300 {
@@ -2043,7 +2043,7 @@ mod tests {
 
     #[test]
     fn open_refuses_unwritable_features() {
-        let dir = std::env::temp_dir().join(format!("mosaic-rocompat-{}", std::process::id()));
+        let dir = crate::util::TestDir::new(format!("mosaic-rocompat-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("t.mosaic");
         {
@@ -2080,7 +2080,7 @@ mod tests {
     /// until the count of segments passed the file's size in units.
     #[test]
     fn journal_cycles_are_errors() {
-        let dir = std::env::temp_dir().join(format!("mosaic-cycle-{}", std::process::id()));
+        let dir = crate::util::TestDir::new(format!("mosaic-cycle-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("t.mosaic");
         let mut s = Store::create(&path, 65536).unwrap();
@@ -2108,7 +2108,7 @@ mod tests {
     /// damaged pointer of 4 GiB was allocated before the read failed.
     #[test]
     fn reads_past_the_file_are_refused_before_allocating() {
-        let dir = std::env::temp_dir().join(format!("mosaic-bigread-{}", std::process::id()));
+        let dir = crate::util::TestDir::new(format!("mosaic-bigread-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let src = Source::create(&dir.join("t")).unwrap();
         src.write_at(&[1; 100], DATA_START).unwrap();
@@ -2133,7 +2133,7 @@ mod tests {
 
     #[test]
     fn free_space_journal_across_reopens() {
-        let dir = std::env::temp_dir().join(format!("mosaic-space-{}", std::process::id()));
+        let dir = crate::util::TestDir::new(format!("mosaic-space-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("t.mosaic");
         let mut rng = 0x2545f4914f6cdd1du64;
@@ -2206,7 +2206,7 @@ mod tests {
     /// name the same block.
     #[test]
     fn idmap_runs_against_model() {
-        let dir = std::env::temp_dir().join(format!("mosaic-idmap-{}", std::process::id()));
+        let dir = crate::util::TestDir::new(format!("mosaic-idmap-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("t.mosaic");
         let mut s = Store::create(&path, 65536).unwrap();
@@ -2258,7 +2258,7 @@ mod tests {
 
     #[test]
     fn store_commit_reopen() {
-        let dir = std::env::temp_dir().join(format!("mosaic-store-{}", std::process::id()));
+        let dir = crate::util::TestDir::new(format!("mosaic-store-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("t.mosaic");
         {

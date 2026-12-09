@@ -300,7 +300,7 @@ mod tests {
 
     #[test]
     fn polygon_with_hole() {
-        let dir = std::env::temp_dir().join(format!("mosaic-poly-{}", std::process::id()));
+        let dir = crate::util::TestDir::new(format!("mosaic-poly-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let p = dir.join("t.poly");
         std::fs::write(

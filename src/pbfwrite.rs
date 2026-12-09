@@ -820,7 +820,7 @@ mod tests {
 
     #[test]
     fn the_output_may_not_be_the_input() {
-        let dir = std::env::temp_dir().join(format!("mosaic-pbfout-{}", std::process::id()));
+        let dir = crate::util::TestDir::new(format!("mosaic-pbfout-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let a = dir.join("a.mosaic");
         std::fs::write(&a, b"x").unwrap();
@@ -910,7 +910,7 @@ mod tests {
     #[test]
     fn many_groups_are_written_in_order_whatever_the_threads() {
         use rayon::prelude::*;
-        let dir = std::env::temp_dir().join(format!("mosaic-groups-{}", std::process::id()));
+        let dir = crate::util::TestDir::new(format!("mosaic-groups-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let b = many();
         // Rows in a scrambled order.
@@ -983,7 +983,7 @@ mod tests {
     /// tags.
     #[test]
     fn an_empty_key_stays_on_its_node() {
-        let dir = std::env::temp_dir().join(format!("mosaic-emptykey-{}", std::process::id()));
+        let dir = crate::util::TestDir::new(format!("mosaic-emptykey-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let mut b = Batch::new();
         let (a, name, x) = (
@@ -1021,7 +1021,7 @@ mod tests {
     /// names; the link stays. Nothing is left beside the output.
     #[test]
     fn a_link_as_output_is_followed() {
-        let dir = std::env::temp_dir().join(format!("mosaic-pbflink-{}", std::process::id()));
+        let dir = crate::util::TestDir::new(format!("mosaic-pbflink-{}", std::process::id()));
         std::fs::create_dir_all(dir.join("real")).unwrap();
         let target = dir.join("real/target.osm.pbf");
         std::fs::write(&target, b"").unwrap();
@@ -1058,7 +1058,7 @@ mod tests {
     /// several blocks that a reader accepts.
     #[test]
     fn large_relations_are_cut_into_blocks_a_reader_accepts() {
-        let dir = std::env::temp_dir().join(format!("mosaic-pbfsink-{}", std::process::id()));
+        let dir = crate::util::TestDir::new(format!("mosaic-pbfsink-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let mut b = Batch::new();
         let role = b.strings.intern(b"outer");

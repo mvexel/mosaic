@@ -1476,7 +1476,7 @@ mod tests {
     }
 
     fn run(seed: u64, leaf: usize, inner: usize, min_height: u8) {
-        let dir = std::env::temp_dir().join(format!("mosaic-tree-{}-{seed}", std::process::id()));
+        let dir = crate::util::TestDir::new(format!("mosaic-tree-{}-{seed}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let src = Arc::new(Source::create(&dir.join("t")).unwrap());
         let mut mem = Mem {
@@ -1587,8 +1587,10 @@ mod tests {
     #[test]
     fn shrinking_commit_reads_its_own_nodes() {
         for keep in [1u128, 3, 40, 200] {
-            let dir = std::env::temp_dir()
-                .join(format!("mosaic-tree-shrink-{}-{keep}", std::process::id()));
+            let dir = crate::util::TestDir::new(format!(
+                "mosaic-tree-shrink-{}-{keep}",
+                std::process::id()
+            ));
             std::fs::create_dir_all(&dir).unwrap();
             let src = Arc::new(Source::create(&dir.join("t")).unwrap());
             let mut mem = Mem {
@@ -1633,7 +1635,7 @@ mod tests {
 
     #[test]
     fn reused_space_is_detected() {
-        let dir = std::env::temp_dir().join(format!("mosaic-tree-gen-{}", std::process::id()));
+        let dir = crate::util::TestDir::new(format!("mosaic-tree-gen-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let src = Arc::new(Source::create(&dir.join("t")).unwrap());
         let mut mem = Mem {
@@ -1701,7 +1703,7 @@ mod tests {
     /// before and after edits and commits.
     #[test]
     fn bulk_load_and_floor_against_model() {
-        let dir = std::env::temp_dir().join(format!("mosaic-tree-bulk-{}", std::process::id()));
+        let dir = crate::util::TestDir::new(format!("mosaic-tree-bulk-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let src = Arc::new(Source::create(&dir.join("t")).unwrap());
         let mut mem = Mem {
@@ -1798,7 +1800,7 @@ mod tests {
     /// range is checked on each step down.
     #[test]
     fn shared_subtrees_are_errors() {
-        let dir = std::env::temp_dir().join(format!("mosaic-tree-dag-{}", std::process::id()));
+        let dir = crate::util::TestDir::new(format!("mosaic-tree-dag-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let mut raw = Raw {
             src: Arc::new(Source::create(&dir.join("t")).unwrap()),
@@ -1836,7 +1838,7 @@ mod tests {
     /// leaf's first key. The leaf is dropped instead.
     #[test]
     fn empty_leaf_takes_an_update() {
-        let dir = std::env::temp_dir().join(format!("mosaic-tree-empty-{}", std::process::id()));
+        let dir = crate::util::TestDir::new(format!("mosaic-tree-empty-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let mut raw = Raw {
             src: Arc::new(Source::create(&dir.join("t")).unwrap()),
@@ -1887,7 +1889,7 @@ mod tests {
     /// down, and encoding them overflowed. The neighbour is now checked.
     #[test]
     fn damaged_neighbours_are_not_merged() {
-        let dir = std::env::temp_dir().join(format!("mosaic-tree-merge-{}", std::process::id()));
+        let dir = crate::util::TestDir::new(format!("mosaic-tree-merge-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let mut raw = Raw {
             src: Arc::new(Source::create(&dir.join("t")).unwrap()),

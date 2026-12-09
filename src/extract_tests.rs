@@ -289,7 +289,7 @@ fn run(store: &mut Store, dir: &Path, area: &Area, s: &Strategy) -> Ids {
 
 #[test]
 fn extracts_match_osmium_rules() {
-    let dir = std::env::temp_dir().join(format!("mosaic-extract-{}", std::process::id()));
+    let dir = crate::util::TestDir::new(format!("mosaic-extract-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let p = dir.join("fixture.mosaic");
     std::fs::copy(data("fixture.mosaic"), &p).unwrap();

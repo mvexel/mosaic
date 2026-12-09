@@ -1144,8 +1144,12 @@ mod tests {
     use super::testpbf::*;
     use super::*;
 
+    fn dir_name(test: &str) -> String {
+        format!("mosaic-pbf-{test}-{}", std::process::id())
+    }
+
     fn dir(test: &str) -> PathBuf {
-        std::env::temp_dir().join(format!("mosaic-pbf-{test}-{}", std::process::id()))
+        std::env::temp_dir().join(dir_name(test))
     }
 
     /// Every dense node of a file: ID, metadata, user name.
@@ -1174,6 +1178,7 @@ mod tests {
     /// `osmpbf` alone reports none for such nodes.
     #[test]
     fn dense_nodes_with_some_metadata() {
+        let _dir = crate::util::TestDir::new(dir_name("meta"));
         let cases: Vec<(Vec<(u64, Vec<i64>)>, [i32; 3], [i64; 3], &str)> = vec![
             (vec![(1, vec![4, 5, 6])], [4, 5, 6], [0; 3], ""),
             (
@@ -1236,6 +1241,7 @@ mod tests {
     /// Blobs compressed with zstd and lz4 read as raw ones do.
     #[test]
     fn zstd_and_lz4_blobs() {
+        let _dir = crate::util::TestDir::new(dir_name("zstd"));
         let b = three(&[(1, vec![4, 5, 6])]);
         let want = nodes(&write(
             &dir("zstd"),
@@ -1271,6 +1277,7 @@ mod tests {
     /// not support are refused with a message that says so.
     #[test]
     fn refused_files() {
+        let _dir = crate::util::TestDir::new(dir_name("refused"));
         let block = three(&[]);
         let good = file(&[("OSMHeader", raw(&header())), ("OSMData", zstd(&block))]);
         assert!(open_err("empty", b"").contains("empty"));
@@ -1307,6 +1314,7 @@ mod tests {
     /// as a bug. Before, every panic under `guarded` blamed the input.
     #[test]
     fn panics_name_their_cause() {
+        let _dir = crate::util::TestDir::new(dir_name("panic"));
         let e = format!(
             "{:#}",
             guarded(|| -> Result<()> { panic!("boom") }).unwrap_err()
@@ -1372,6 +1380,7 @@ mod tests {
     /// are read.
     #[test]
     fn damaged_files_do_not_panic() {
+        let _dir = crate::util::TestDir::new(dir_name("fuzz"));
         use crate::util::fuzz::{mutate, no_panic, Rng};
         let good = file(&[
             ("OSMHeader", raw(&header())),

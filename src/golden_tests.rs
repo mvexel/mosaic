@@ -21,8 +21,8 @@ fn data(name: &str) -> PathBuf {
         .join(name)
 }
 
-fn scratch(name: &str) -> PathBuf {
-    let d = std::env::temp_dir().join(format!("mosaic-golden-{name}-{}", std::process::id()));
+fn scratch(name: &str) -> crate::util::TestDir {
+    let d = crate::util::TestDir::new(format!("mosaic-golden-{name}-{}", std::process::id()));
     std::fs::create_dir_all(&d).unwrap();
     d
 }
@@ -85,7 +85,7 @@ fn golden_build_is_byte_identical() {
             level: 3,
             spill_batch: 4 << 20,
             buffer: 512 << 20,
-            tmp: dir.clone(),
+            tmp: dir.to_path_buf(),
             sync: false,
         };
         let pool = rayon::ThreadPoolBuilder::new()
