@@ -1,9 +1,9 @@
 [package]
 name = "mosaic"
-version = "0.0.1"
+version = "0.1.0"
 edition = "2021"
 publish = false
-description = "Prototype of a spatially indexed, diff-updatable OSM file format with inline geometry."
+description = "A file format and tool for OpenStreetMap data stored by place, with inline geometry, updated in place from replication diffs."
 license = "ISC"
 
 # A workspace of its own: not a member of any package above it.

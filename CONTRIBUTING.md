@@ -1,0 +1,122 @@
+# Developing Mosaic
+
+Mosaic is a crate of its own. It was first written on a branch of the
+cosmo repository, shares no code with cosmo, and nothing in cosmo depends
+on it.
+
+## Build and test
+
+```bash
+cargo build --release
+cargo test --release
+cargo clippy --release --all-targets -- -D warnings
+cargo fmt --check
+```
+
+CI runs these four on Linux and macOS for every push to `main` and every
+pull request (`.github/workflows/ci.yml`).
+
+`apply_tests.rs` grows a file from nothing with random diffs and compares it
+with an in-memory model after every commit. `tests/cli.rs` runs the binary
+as a user does, including `update` from a local replication source, killed
+inside each of its writes and run again.
+
+`fuzz/` holds cargo-fuzz targets for each decoder: blocks, tree nodes,
+envelopes, superblocks, free space, osmChange, PBF, and whole files.
+`scripts/fuzz.sh 900` runs each for 15 minutes. Inputs that made a target
+fail are kept in `fuzz/regressions`, and each fix has a test. `cargo test`
+replays them as well (`golden_tests::fuzz_regressions`), in a child process
+that skips checksums, as the fuzz build does (`MOSAIC_TEST_NO_SUMS`, read in
+test builds only).
+
+`tests/data` holds golden files: a small extract, its diff, and the Mosaic
+files built from them. `scripts/golden.sh` makes them again; a change that
+alters the bytes of a build must say why.
+
+## Developer commands
+
+These are left out of `mosaic --help` but work as before:
+
+```bash
+# Read benchmarks: decode everything, or geometry only; the same totals
+# from a PBF; build the rings of every multipolygon from its own record.
+mosaic scan out.mosaic [--what geometry]
+mosaic scan-pbf input.osm.pbf
+mosaic rings out.mosaic
+
+# The element digest of a file, and two PBFs compared element by element.
+mosaic digest out.mosaic
+mosaic pbf-diff a.osm.pbf b.osm.pbf
+
+# Cut planet diffs down to the region a file covers, write the regional
+# diffs, and apply them.
+mosaic regional-apply out.mosaic *.osc.gz --region-poly region.poly --out-dir regional/
+
+# Measure an input too large to convert: the node ID map it would get, and
+# the vertices its relations would carry.
+mosaic sim-idmap planet.osm.pbf
+mosaic sim-relations planet.osm.pbf
+```
+
+`--no-sync` (build, apply, update) skips waiting for the disk, for
+benchmarks.
+
+## Environment variables for tests
+
+These are for the tests and the scripts only, and must not be set
+otherwise:
+
+| Variable | Effect |
+|----------|--------|
+| `MOSAIC_CRASH_AT_WRITE=k` | Abort the process half way through its k-th write |
+| `MOSAIC_HOLD_READ=path` | A reader that opened a file creates `path.held`, then waits up to ten minutes for `path` to exist, holding its generation: a writer cannot reuse space meanwhile |
+| `MOSAIC_JOURNAL_SEGMENT`, `MOSAIC_JOURNAL_MIN` | Size of free-space journal segments, and the smallest journal that is condensed |
+| `MOSAIC_TREE_LEAF` | Target size of tree leaves |
+
+## Scripts
+
+| Script | Purpose |
+|--------|---------|
+| `scripts/phase-test.sh` | Large-file checks of a change against the commit before it: build, export, extract, apply, verify |
+| `scripts/extract-test.sh` | Extracts at three sizes, compared with `osmium extract` |
+| `scripts/fetch-diffs.sh` | Download replication diffs |
+| `scripts/week-test.sh` | Apply a week of diffs and compare with `osmium apply-changes` |
+| `scripts/crash-test.sh` | Kill an update inside every write, with a reader open, and check the file |
+| `scripts/disk-full.sh` | Run apply and build out of disk space and check the file |
+| `scripts/fuzz.sh` | Run the fuzz targets in `fuzz/` (nightly and cargo-fuzz) |
+| `scripts/golden.sh` | Make the golden files in `tests/data` again |
+| `scripts/bench.sh` | Run commands in shuffled rounds; wall, CPU, memory |
+| `scripts/bench-read-write.sh` | Read and write benchmarks against osmium and osmpbf |
+| `scripts/evidence.sh` | Every measurement of the report, in stages |
+| `scripts/apply-summary.py` | Per-commit statistics of `apply --stats` in one table |
+| `scripts/report-numbers.py` | Medians, ratios and the planet projection, from the stage logs |
+
+The scripts need osmium, GNU time and `shuf`. Of the stages of
+`evidence.sh`, the two `pinned` ones also need `taskset`, and `uslowmem`
+needs `systemd-run --user` with the memory controller.
+
+## Large-file checks
+
+CI tests small files only. Before a release, and once at the end of a body
+of work rather than at each step of it, `scripts/phase-test.sh` runs on the
+United States on a Linux machine with 30 GiB of memory. It compares the
+binary built from the change with one built from the commit before it:
+
+```bash
+scripts/phase-test.sh OLD_MOSAIC NEW_MOSAIC us.osm.pbf us.poly HOURLY_DIFF_DIR WORK_DIR
+```
+
+It must end with `phase-test: PASSED`.
+
+## Releases
+
+1. Move the `Unreleased` section of `CHANGELOG.md` under the new version
+   and set `version` in `Cargo.toml`. The version is written into every
+   file as its creator, so build `tests/data/fixture.mosaic` again
+   (`mosaic build tests/data/fixture.osm.pbf tests/data/fixture.mosaic
+   --block-weight 8192`) and check with `cmp -l` that only the superblock
+   differs.
+2. Merge to `main`, then tag: `git tag v0.1.0 && git push origin v0.1.0`.
+3. The release workflow builds the binaries for Linux (x86_64, aarch64) and
+   macOS (arm64) and makes a draft release with them and the version's
+   section of the changelog. Check it and publish it.

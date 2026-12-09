@@ -1,125 +1,139 @@
 # Mosaic
 
-A research prototype of a file format for OpenStreetMap data that is stored
-by place, carries geometry inline and is updated in place.
+Mosaic is a file format and a command-line tool for OpenStreetMap data. A
+Mosaic file keeps its data by place, carries the geometry of ways and
+relations inline, and is updated in place from replication diffs.
 
-- [docs/format.md](docs/format.md): the format.
-- [docs/report.md](docs/report.md): what was measured, on which data, and
-  what the measurements say about a planet file.
+Use it in place of a PBF when you keep a regional extract current and
+read areas out of it:
 
-Mosaic is a crate of its own. It was first written on a branch of the
-cosmo repository, shares no code with cosmo, and nothing in cosmo depends
-on it.
+- **Kept current in place.** `mosaic update` fetches the minutely, hourly
+  or daily diffs the file lacks and applies each as one commit. A commit
+  takes well under a second on a file of the United States. A file is
+  never half updated: a reader sees one commit or the next, and an update
+  that is interrupted continues where it stopped.
+- **Areas without a full scan.** Data is stored in blocks by tile, so an
+  extract reads the blocks over the area, not the whole file. A city box
+  reads about 40 MiB of a 20 GiB file of the United States.
+- **Geometry included.** Every way carries the coordinates of its nodes, and
+  every multipolygon its rings, so a reader needs no node index.
+- **Lossless.** `mosaic export` writes the same elements as the PBF the
+  file was built from, with the diffs applied since.
 
-## Build
+A Mosaic file is about 1.6 times the size of the PBF. To read the data in a
+program today you export or extract a PBF; a library to read Mosaic files
+directly is planned.
+
+## Install
+
+### Release binaries
+
+Download the archive for your platform from the
+[releases page](https://github.com/mvexel/mosaic/releases): Linux on
+x86_64 or aarch64, or macOS on Apple silicon. Unpack it and put `mosaic`
+on your `PATH`:
 
 ```bash
-cargo build --release
+tar xzf mosaic-0.1.0-x86_64-unknown-linux-gnu.tar.gz
+sudo install mosaic-0.1.0-x86_64-unknown-linux-gnu/mosaic /usr/local/bin/
+mosaic --version
 ```
 
-zstd is built from bundled C sources, so a C compiler is needed.
+### From source
+
+You need Rust (stable, from [rustup](https://rustup.rs)) and a C compiler:
+zstd and ring are built from bundled C sources.
+
+```bash
+cargo install --locked --git https://github.com/mvexel/mosaic --tag v0.1.0
+# or, in a clone:
+cargo build --release   # target/release/mosaic
+```
+
+## Quick start
+
+```bash
+# 1. Get an extract. Geofabrik extracts carry their replication URL.
+curl -LO https://download.geofabrik.de/europe/monaco-latest.osm.pbf
+
+# 2. Build a Mosaic file.
+mosaic build monaco-latest.osm.pbf monaco.mosaic
+
+# 3. Keep it current: run this as often as the source publishes diffs
+#    (daily for Geofabrik), e.g. from cron.
+mosaic update monaco.mosaic
+
+# 4. Extract an area to a PBF: a box, or a polygon (.poly or GeoJSON).
+mosaic extract monaco.mosaic harbour.osm.pbf --bbox 7.418,43.731,7.428,43.738
+mosaic extract monaco.mosaic area.osm.pbf --polygon area.geojson -s smart
+
+# 5. Write the whole file back to a PBF.
+mosaic export monaco.mosaic monaco-today.osm.pbf
+```
 
 ## Commands
 
-```bash
-# Convert a PBF (sorted by type and ID) to a Mosaic file. Blobs may be raw
-# or compressed with zlib, lz4 or zstd. Input out of order, with an element
-# twice, or with IDs below 0 or from 2^62 on is refused, as is damaged
-# input. An existing output is replaced only if it is a Mosaic file, or what
-# an interrupted build left, and no other process uses it. The file is
-# written as out.mosaic.<pid>.tmp and renamed when done, so a build that
-# fails leaves a file that was there as it was.
-mosaic build input.osm.pbf out.mosaic [--tmp DIR] [--block-weight N]
+| Command | What it does |
+|---------|--------------|
+| `build IN.osm.pbf OUT.mosaic` | Convert a PBF to a Mosaic file. The PBF must be sorted by type and ID, as planet files, Geofabrik extracts and osmium output are. |
+| `update FILE [--url URL]` | Fetch and apply the diffs the file lacks, until it is current. |
+| `apply FILE DIFF.osc.gz... [--state STATE.txt]` | Apply osmChange files you have, one commit each. |
+| `extract FILE OUT.osm.pbf --bbox W,S,E,N \| --polygon P` | Write an area to a PBF, with osmium's strategies: `simple`, `complete_ways` (the default) or `smart`. |
+| `export FILE OUT.osm.pbf` | Write every element to a PBF sorted by type and ID; `-` for standard output. |
+| `verify FILE` | Check a file against itself: geometry, indexes, free space. |
+| `stats FILE` | Show where the bytes of a file are. |
+| `check FILE REF.osm.pbf` | Compare the elements of a file with those of a PBF. |
 
-# Write every element back to a sorted PBF. `-` writes to standard output.
-# The header carries the bounding box and the replication fields of the
-# file. After an apply it leaves out the sequence number, which apply does
-# not move. The bytes do not depend on the number of threads.
-mosaic export out.mosaic back.osm.pbf [--compression zlib|zlib:N|none] [--tmp DIR]
+`mosaic help COMMAND` gives the options of each. `--jobs N` before the
+command sets the number of threads (by default, one per core).
 
-# Extract a box or a polygon to a PBF, with the strategies of osmium
-# extract: simple, complete_ways (the default) or smart, and their -S
-# options. A polygon is a .poly file or GeoJSON.
-mosaic extract out.mosaic box.osm.pbf --bbox -122.52,37.70,-122.35,37.83
-mosaic extract out.mosaic area.osm.pbf --polygon area.poly -s smart -S types=multipolygon,route
+### Keeping a file current
 
-# Apply osmChange files, one commit each.
-mosaic apply out.mosaic 001.osc.gz 002.osc.gz [--stats apply.tsv]
+A build takes the replication base URL, sequence number and timestamp from
+the PBF header. Geofabrik extracts and planet files carry them. `update`
+then fetches `state.txt` and each missing diff under that URL. Each commit
+records the diff's sequence number, so a later `update` continues from
+there, and an export carries it in its header.
 
-# Cut planet diffs down to the region a file covers, write the regional
-# diffs, and apply them.
-mosaic regional-apply out.mosaic *.osc.gz --region-poly region.poly --out-dir regional/
-
-# Check a file against itself: inline geometry against node records, rings,
-# ID maps, reference tables, block placement, space accounting.
-mosaic verify out.mosaic
-
-# Compare the elements of a Mosaic file with those of a PBF.
-mosaic check out.mosaic reference.osm.pbf
-
-# Where the bytes of a file are: blocks by zoom, tables, free space.
-mosaic stats out.mosaic
-
-# Read benchmarks: decode everything, or geometry only; the same totals
-# from a PBF; build the rings of every multipolygon from its own record.
-mosaic scan out.mosaic [--what geometry]
-mosaic scan-pbf input.osm.pbf
-mosaic rings out.mosaic
-
-# Measure an input too large to convert: the node ID map it would get, and
-# the vertices its relations would carry.
-mosaic sim-idmap planet.osm.pbf
-mosaic sim-relations planet.osm.pbf
-```
-
-`--jobs N` before the command sets the number of threads.
-
-`MOSAIC_LOCK_DIR` names a directory for lock files when none can be made
-next to the data file (format.md, section 5).
-
-These environment variables are for the tests and the scripts only, and
-must not be set otherwise:
-
-| Variable | Effect |
-|----------|--------|
-| `MOSAIC_CRASH_AT_WRITE=k` | Abort the process half way through its k-th write |
-| `MOSAIC_HOLD_READ=path` | A reader that opened a file creates `path.held`, then waits up to ten minutes for `path` to exist, holding its generation: a writer cannot reuse space meanwhile |
-| `MOSAIC_JOURNAL_SEGMENT`, `MOSAIC_JOURNAL_MIN` | Size of free-space journal segments, and the smallest journal that is condensed |
-| `MOSAIC_TREE_LEAF` | Target size of tree leaves |
-
-## Scripts
-
-| Script | Purpose |
-|--------|---------|
-| `scripts/extract-test.sh` | Extracts at three sizes, compared with `osmium extract` |
-| `scripts/fetch-diffs.sh` | Download replication diffs |
-| `scripts/week-test.sh` | Apply a week of diffs and compare with `osmium apply-changes` |
-| `scripts/crash-test.sh` | Kill an update inside every write, with a reader open, and check the file |
-| `scripts/disk-full.sh` | Run apply and build out of disk space and check the file |
-| `scripts/fuzz.sh` | Run the fuzz targets in `fuzz/` (nightly and cargo-fuzz) |
-| `scripts/bench.sh` | Run commands in shuffled rounds; wall, CPU, memory |
-| `scripts/bench-read-write.sh` | Read and write benchmarks against osmium and osmpbf |
-| `scripts/evidence.sh` | Every measurement of the report, in stages |
-| `scripts/apply-summary.py` | Per-commit statistics of `apply --stats` in one table |
-| `scripts/report-numbers.py` | Medians, ratios and the planet projection, from the stage logs |
-
-The scripts need osmium, GNU time and `shuf`. Of the stages of
-`evidence.sh`, the two `pinned` ones also need `taskset`, and `uslowmem`
-needs `systemd-run --user` with the memory controller.
-
-## Tests
+If the PBF has no base URL, or you want another source, give one:
 
 ```bash
-cargo test
+mosaic update planet-area.mosaic --url https://planet.openstreetmap.org/replication/hour
 ```
 
-`apply_tests.rs` grows a file from nothing with random diffs and compares it
-with an in-memory model after every commit.
+When the file's sequence number does not belong to the source (a new URL,
+or diffs applied with `apply` and no `--state`), `update` finds the
+starting point from the file's timestamp. A diff from there may hold
+changes the file has already; applying them again does no harm. A local
+directory laid out as a replication source (`file:///path`, or a plain
+path) works as a URL too.
 
-`fuzz/` holds cargo-fuzz targets for each decoder: blocks, tree nodes,
-envelopes, superblocks, free space, osmChange, PBF, and whole files.
-`scripts/fuzz.sh 900` runs each for 15 minutes. Inputs that made a target
-fail are kept in `fuzz/regressions`, and each fix has a test. `cargo test`
-replays them as well (`golden_tests::fuzz_regressions`), in a child process
-that skips checksums, as the fuzz build does (`MOSAIC_TEST_NO_SUMS`, read in
-test builds only).
+### Several programs at once
+
+Any number of processes may read a file while one writes it: readers keep
+the state they opened, and a writer reuses no space a reader may still
+use. A second writer is refused. Lock files go next to the data file, or
+in `MOSAIC_LOCK_DIR` when that directory is not writable.
+
+## Requirements and limits
+
+- Linux or macOS.
+- Memory for a build grows with the extract: about 16 GiB for the United
+  States, a few GiB for a country of Europe's size. Updates, extracts and
+  exports need far less.
+- Disk: the file is about 1.6 times the PBF, and a build needs about as
+  much again for scratch files (`--tmp DIR` puts them elsewhere).
+- The whole planet is not supported yet: its build needs about 80 GiB of
+  memory or more.
+
+## Documentation
+
+- [docs/format.md](docs/format.md): the file format, version 1.0.
+- [docs/report.md](docs/report.md): what was measured on California, the
+  United States, Europe and the planet, and how.
+- [CHANGELOG.md](CHANGELOG.md): what changed in each release.
+- [CONTRIBUTING.md](CONTRIBUTING.md): tests, scripts and benchmarks.
+
+## License
+
+ISC. See [LICENSE](LICENSE).
