@@ -12,6 +12,8 @@ mod batch;
 mod block;
 mod build;
 mod envelope;
+#[cfg(test)]
+mod export_tests;
 mod extract;
 mod lock;
 #[cfg(test)]
@@ -91,9 +93,15 @@ enum Cmd {
     /// Write every element to a PBF sorted by type and ID.
     Export {
         file: PathBuf,
+        /// The PBF to write; `-` for standard output.
         output: PathBuf,
+        /// Directory for scratch files (default: that of the output).
         #[arg(long)]
         tmp: Option<PathBuf>,
+        /// Compression of the PBF blocks: `zlib` (level 6), `zlib:0` to
+        /// `zlib:9`, or `none`.
+        #[arg(long, default_value = "zlib")]
+        compression: String,
     },
     /// Extract a bounding box to a PBF (osmium's complete_ways rule).
     Extract {
@@ -193,6 +201,18 @@ fn tmp_dir(tmp: Option<PathBuf>, output: &std::path::Path) -> PathBuf {
             .filter(|p| !p.as_os_str().is_empty())
             .map(|p| p.to_path_buf())
             .unwrap_or_else(|| PathBuf::from(".")),
+    }
+}
+
+/// The zlib level of `--compression`, or none for uncompressed blocks.
+fn parse_compression(s: &str) -> Result<Option<u32>> {
+    match s {
+        "none" => Ok(None),
+        "zlib" => Ok(Some(6)),
+        _ => match s.strip_prefix("zlib:").map(|l| l.parse::<u32>()) {
+            Some(Ok(l)) if l <= 9 => Ok(Some(l)),
+            _ => bail!("--compression is none, zlib or zlib:0 to zlib:9"),
+        },
     }
 }
 
@@ -442,22 +462,47 @@ fn main() -> Result<()> {
                 util::peak_rss_mib()
             );
         }
-        Cmd::Export { file, output, tmp } => {
+        Cmd::Export {
+            file,
+            output,
+            tmp,
+            compression,
+        } => {
+            let zlib = parse_compression(&compression)?;
+            pbfwrite::check_output(&file, &output)?;
             let cpu0 = util::cpu_seconds();
             let t0 = Instant::now();
+            let anon = util::AnonPeak::start();
             let store = store::Store::open(&file, false)?;
             let header = pbfwrite::PbfHeader::of(&store.sb);
-            let sink = pbfwrite::PbfSink::new(&tmp_dir(tmp, &output), header)?;
+            let sink =
+                pbfwrite::PbfSink::new(&tmp_dir(tmp, &output), header)?.compression(zlib);
             extract::export(&store, &sink)?;
             store.finish_read()?;
+            drop(store);
+            let t_read = t0.elapsed().as_secs_f64();
+            let anon_read = anon.finish();
+            let anon = util::AnonPeak::start();
             let counts = sink.finish(&output)?;
-            println!("exported {counts:?} elements");
-            println!(
-                "export: {:.2} s wall, {:.2} s cpu, peak RSS {:.0} MiB",
+            let mut report = format!(
+                "exported {counts:?} elements\nexport: {:.2} s wall (read {t_read:.2} s, write {:.2} s), {:.2} s cpu, peak RSS {:.0} MiB",
                 t0.elapsed().as_secs_f64(),
+                t0.elapsed().as_secs_f64() - t_read,
                 util::cpu_seconds() - cpu0,
                 util::peak_rss_mib()
             );
+            // The file is mapped, so its pages count in the peak.
+            if let (Some(r), Some(w)) = (anon_read, anon.finish()) {
+                report += &format!(
+                    "\nmemory of the export itself, without the mapped file: {r:.0} MiB at most while reading, {w:.0} MiB while writing"
+                );
+            }
+            // Standard output may be the PBF.
+            if output == std::path::Path::new("-") {
+                eprintln!("{report}");
+            } else {
+                println!("{report}");
+            }
         }
         Cmd::Extract {
             file,

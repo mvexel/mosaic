@@ -16,7 +16,7 @@ osmpbf = "0.3.8"
 zstd = "0.13"
 rayon = "1.10"
 memmap2 = "0.9"
-flate2 = "1.1"
+flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
 quick-xml = "0.37"
 xxhash-rust = { version = "0.8", features = ["xxh3"] }
 libc = "0.2"
