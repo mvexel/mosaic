@@ -5,6 +5,20 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::time::Instant;
 
+/// Whether readers skip their checksums: in the fuzz targets, which cannot
+/// forge them, and in a test process that replays the targets' inputs
+/// (`MOSAIC_TEST_NO_SUMS`, read in test builds only).
+pub fn skip_sums() -> bool {
+    #[cfg(test)]
+    {
+        static SKIP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *SKIP.get_or_init(|| std::env::var_os("MOSAIC_TEST_NO_SUMS").is_some()) {
+            return true;
+        }
+    }
+    cfg!(fuzzing)
+}
+
 /// How much work an ordered pipeline may have under way, in the weights
 /// of its items.
 #[derive(Clone, Copy, Debug)]

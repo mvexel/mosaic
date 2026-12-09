@@ -1,0 +1,97 @@
+[package]
+name = "mosaic-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2021"
+
+[package.metadata]
+cargo-fuzz = true
+
+# A workspace of its own, apart from the crate it tests.
+[workspace]
+members = ["."]
+
+[dependencies]
+libfuzzer-sys = "0.4"
+anyhow = "1"
+osmpbf = "0.3.8"
+zstd = "0.13"
+lz4_flex = { version = "0.12", default-features = false, features = ["std", "safe-decode"] }
+rayon = "1.10"
+memmap2 = "0.9"
+flate2 = "1.1"
+quick-xml = "0.37"
+xxhash-rust = { version = "0.8", features = ["xxh3"] }
+libc = "0.2"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(fuzzing)"] }
+
+# Arithmetic that overflows is a finding, as in a debug build.
+[profile.release]
+debug = 1
+debug-assertions = true
+overflow-checks = true
+
+[[bin]]
+name = "block"
+path = "fuzz_targets/block.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "tree_node"
+path = "fuzz_targets/tree_node.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "envelope"
+path = "fuzz_targets/envelope.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "superblock"
+path = "fuzz_targets/superblock.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "free_space"
+path = "fuzz_targets/free_space.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "osc"
+path = "fuzz_targets/osc.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "pbf"
+path = "fuzz_targets/pbf.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "file"
+path = "fuzz_targets/file.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "make_seeds"
+path = "src/bin/make_seeds.rs"
+test = false
+doc = false
+bench = false

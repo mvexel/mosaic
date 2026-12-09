@@ -66,6 +66,9 @@ pub struct Allocator {
     /// What the commit in progress allocated and released, for its record.
     allocs: Vec<(u64, u64)>,
     frees: Vec<(u64, u64)>,
+    /// Set when space was made free that already was: the state on disk
+    /// is damaged.
+    overlap: bool,
 }
 
 impl Allocator {
@@ -79,6 +82,14 @@ impl Allocator {
     }
 
     fn insert_free(&mut self, mut off: u64, mut len: u64) {
+        // Space freed twice: only a damaged snapshot or journal says so.
+        // Inserting it would let two extents share space, so it is noted
+        // and the loader refuses the state.
+        let before = self.free.range(..off).next_back().is_some_and(|(&po, &pl)| po + pl > off);
+        if before || self.free.range(off..off.saturating_add(len)).next().is_some() {
+            self.overlap = true;
+            return;
+        }
         if let Some((&po, &pl)) = self.free.range(..off).next_back() {
             if po + pl == off {
                 self.free.remove(&po);
@@ -179,16 +190,16 @@ impl Allocator {
     pub fn committed(&mut self, gen: u64) {
         self.allocs.clear();
         self.frees.clear();
-        self.gen = gen + 1;
+        self.gen = gen.saturating_add(1);
     }
 
     /// Free space, deferred extents included.
     pub fn free_units(&self) -> u64 {
-        self.free.values().sum::<u64>() + self.deferred_units()
+        self.free.values().fold(0u64, |a, &l| a.saturating_add(l)).saturating_add(self.deferred_units())
     }
 
     pub fn deferred_units(&self) -> u64 {
-        self.deferred.values().flatten().map(|d| d.1).sum()
+        self.deferred.values().flatten().fold(0u64, |a, d| a.saturating_add(d.1))
     }
 
     pub fn free_extents(&self) -> usize {
@@ -232,14 +243,33 @@ impl Allocator {
             a.insert_free(o, l);
         }
         let n = rd.get_u();
+        ensure!(n <= rd.remaining() as u64, "free-space snapshot: bad encoding");
         for _ in 0..n {
             let g = rd.get_u();
             let v = get_list(&mut rd)?;
             ensure!(v.iter().all(|&(o, l)| o + l <= a.end_units), "free-space snapshot: extent past the end");
-            a.deferred.insert(g, v);
+            a.deferred.entry(g).or_default().extend(v);
         }
         ensure!(!rd.err && rd.pos() == b.len(), "free-space snapshot: bad encoding");
+        a.check().map_err(|e| anyhow::anyhow!("free-space snapshot: {e}"))?;
         Ok(a)
+    }
+
+    /// No two extents, free or deferred, share space, and none lies past
+    /// the end. What a snapshot and a journal say is checked with this once
+    /// they are loaded: a damaged one could otherwise make the allocator
+    /// give the same space to two extents.
+    pub fn check(&self) -> Result<()> {
+        let all = self.free_list();
+        ensure!(
+            !self.overlap && all.windows(2).all(|w| w[0].0 + w[0].1 <= w[1].0),
+            "extents overlap"
+        );
+        ensure!(
+            all.last().is_none_or(|&(o, l)| o + l <= self.end_units),
+            "an extent lies past the end"
+        );
+        Ok(())
     }
 
     /// The journal record of the commit in progress.
@@ -259,7 +289,10 @@ impl Allocator {
         let allocs = get_list(&mut rd)?;
         let frees = get_list(&mut rd)?;
         ensure!(!rd.err && rd.pos() == b.len(), "free-space journal: bad record");
-        ensure!(gen >= self.gen && below <= gen, "free-space journal: records out of order");
+        ensure!(
+            gen >= self.gen && below <= gen && gen < u64::MAX,
+            "free-space journal: records out of order"
+        );
         self.gen = gen;
         self.retire(below);
         for (o, l) in allocs {
@@ -267,8 +300,14 @@ impl Allocator {
         }
         for (o, l) in frees {
             ensure!(o + l <= self.end_units, "free-space journal: release past the end");
+            let free_before = self.free.range(..o).next_back().is_some_and(|(&fo, &fl)| fo + fl > o);
+            ensure!(
+                !free_before && self.free.range(o..o + l).next().is_none(),
+                "free-space journal: release of space that is free"
+            );
             self.deferred.entry(gen).or_default().push((o, l));
         }
+        ensure!(!self.overlap, "free-space journal: space freed twice");
         self.gen = gen + 1;
         Ok(())
     }
@@ -350,7 +389,8 @@ pub fn parse_segment_header(b: &[u8]) -> Result<(u64, u32, u32)> {
     ensure!(b.len() >= SEGMENT_HEADER, "free-space journal: segment truncated");
     ensure!(b[0] == K_SEGMENT, "free-space journal: not a journal segment");
     let s = u64::from_le_bytes(b[24..32].try_into()?);
-    ensure!(s == xxh3_64(&b[..24]), "free-space journal: segment header checksum mismatch");
+    // The fuzz targets cannot forge checksums; they test what lies behind.
+    ensure!(crate::util::skip_sums() || s == xxh3_64(&b[..24]), "free-space journal: segment header checksum mismatch");
     Ok((
         u64::from_le_bytes(b[8..16].try_into()?),
         u32::from_le_bytes(b[16..20].try_into()?),
@@ -378,7 +418,7 @@ pub fn records(b: &[u8]) -> Result<Vec<&[u8]>> {
         let end = at + 4 + n;
         ensure!(end + 8 <= b.len(), "free-space journal: record truncated");
         let s = u64::from_le_bytes(b[end..end + 8].try_into()?);
-        ensure!(s == xxh3_64(&b[at..end]), "free-space journal: record checksum mismatch");
+        ensure!(crate::util::skip_sums() || s == xxh3_64(&b[at..end]), "free-space journal: record checksum mismatch");
         v.push(&b[at + 4..end]);
         at = end + 8;
     }
@@ -572,5 +612,76 @@ mod tests {
         let mut d = Allocator::new(20, 1);
         d.end_units = 30;
         assert!(d.replay(&b.record()).is_err());
+    }
+
+    /// Inputs the fuzz target `free_space` failed on
+    /// (fuzz/regressions/free_space): a snapshot, then a journal segment.
+    /// What loads and replays passes the check, and then has no two
+    /// extents in the same space.
+    #[test]
+    fn fuzz_regressions() {
+        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/fuzz/regressions/free_space");
+        for f in std::fs::read_dir(dir).unwrap() {
+            let p = f.unwrap().path();
+            let data = std::fs::read(&p).unwrap();
+            let n = (u16::from_le_bytes([data[0], data[1]]) as usize).min(data.len() - 2);
+            let (snap, seg) = data[2..].split_at(n);
+            let Ok(mut a) = Allocator::load_snapshot(snap) else {
+                continue;
+            };
+            let replayed = records(seg).map(|r| r.into_iter().all(|r| a.replay(r).is_ok()));
+            if replayed.is_ok_and(|ok| !ok) || a.check().is_err() {
+                continue;
+            }
+            a.retire(a.gen);
+            let l = a.free_list();
+            assert!(l.windows(2).all(|w| w[0].0 + w[0].1 <= w[1].0), "{p:?}");
+        }
+    }
+
+    /// Found by review: a snapshot or journal that made one extent free
+    /// twice, or free and deferred at once, was loaded, and the allocator
+    /// then gave the same space to two extents. Such a state is an error.
+    #[test]
+    fn space_free_twice_is_an_error() {
+        let snap = |free: &[(u64, u64)], deferred: &[(u64, u64)]| {
+            let mut b = Vec::new();
+            put_u(&mut b, 100);
+            put_u(&mut b, 1);
+            put_list(&mut b, free.to_vec());
+            put_u(&mut b, 1);
+            put_u(&mut b, 5);
+            put_list(&mut b, deferred.to_vec());
+            b
+        };
+        assert!(Allocator::load_snapshot(&snap(&[(10, 5), (20, 5)], &[(40, 5)])).is_ok());
+        for (free, deferred) in [
+            (vec![(10, 5), (12, 5)], vec![]),
+            (vec![(10, 5), (10, 2)], vec![]),
+            (vec![(10, 5)], vec![(14, 3)]),
+            (vec![], vec![(30, 5), (31, 1)]),
+        ] {
+            let err = Allocator::load_snapshot(&snap(&free, &deferred)).unwrap_err().to_string();
+            assert!(err.contains("overlap"), "{free:?} {deferred:?}: {err}");
+        }
+        // A record that releases space that is free.
+        let mut a = Allocator::load_snapshot(&snap(&[(10, 5)], &[])).unwrap();
+        let mut r = Allocator::new(100, 7);
+        r.release(12, 2);
+        let err = a.replay(&r.record()).unwrap_err().to_string();
+        assert!(err.contains("release of space that is free"), "{err}");
+        // Two records that release the same extent: once both are retired,
+        // it would be free twice.
+        let mut a = Allocator::load_snapshot(&snap(&[], &[])).unwrap();
+        let mut r = Allocator::new(100, 7);
+        r.release(50, 4);
+        a.replay(&r.record()).unwrap();
+        let mut r = Allocator::new(100, 8);
+        r.retired_below = 1;
+        r.release(51, 1);
+        a.replay(&r.record()).unwrap();
+        let r = Allocator::new(100, 9);
+        let err = a.replay(&r.record()).unwrap_err().to_string();
+        assert!(err.contains("freed twice"), "{err}");
     }
 }

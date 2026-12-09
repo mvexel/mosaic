@@ -208,7 +208,8 @@ impl Super {
         if header_len < sb::LEN_1_0 || header_len + 8 > b.len() {
             return Err(SbError::Invalid);
         }
-        if u64_at(header_len) != xxh3_64(&b[..header_len]) {
+        // The fuzz targets cannot forge checksums; they test what lies behind.
+        if !crate::util::skip_sums() && u64_at(header_len) != xxh3_64(&b[..header_len]) {
             return Err(SbError::Invalid);
         }
         // Only a superblock with a good checksum says anything about the
@@ -262,6 +263,16 @@ impl Super {
 
     pub fn root(&self, slot: usize) -> Extent {
         self.roots[slot].0
+    }
+}
+
+/// Parse `b` as a superblock slot, and write it back, for the fuzz
+/// targets.
+#[cfg(fuzzing)]
+pub fn fuzz_superblock(b: &[u8]) {
+    if let Ok(sb) = Super::from_bytes(b) {
+        let again = Super::from_bytes(&sb.to_bytes()).ok();
+        assert!(again.is_some_and(|a| a.generation == sb.generation && a.roots == sb.roots));
     }
 }
 
@@ -325,6 +336,15 @@ impl Source {
     /// An extent read with `pread`.
     pub fn read(&self, e: Extent) -> Result<Vec<u8>> {
         self.check(e)?;
+        // A writer has no bounds, as it reads what it writes. A damaged
+        // pointer may still name gigabytes: those must be in the file
+        // before they are allocated.
+        if e.len > 1 << 20 {
+            let len = self.file.metadata().context("stat")?.len();
+            if e.off.checked_add(e.len as u64).is_none_or(|x| x > len) {
+                bail!("extent of {} bytes at {} is past the end of the file ({len} bytes)", e.len, e.off);
+            }
+        }
         let mut buf = vec![0u8; e.len as usize];
         self.file
             .read_exact_at(&mut buf, e.off)
@@ -336,7 +356,9 @@ impl Source {
     pub fn slice(&self, e: Extent) -> Result<&[u8]> {
         self.check(e)?;
         let m = self.mmap.as_ref().context("store is not mapped")?;
-        m.get(e.off as usize..e.off as usize + e.len as usize)
+        let start = usize::try_from(e.off).context("extent outside the file")?;
+        m.get(start..start.saturating_add(e.len as usize))
+            .filter(|s| s.len() == e.len as usize)
             .context("extent outside the file")
     }
 
@@ -790,7 +812,7 @@ impl Page {
         let (mut ps, mut pz, mut px, mut py) = (0u32, 255u8, 0i64, 0i64);
         for _ in 0..n {
             let v = rd.get_u();
-            ps += (v >> 2) as u32;
+            ps = ps.wrapping_add((v >> 2) as u32);
             if v & 1 != 0 {
                 pz = rd.get_u8();
             }
@@ -799,8 +821,8 @@ impl Page {
                 bail!("ID map page: bad part number");
             }
             let t = if pz <= crate::tile::ZMAX {
-                px += rd.get_i();
-                py += rd.get_i();
+                px = px.wrapping_add(rd.get_i());
+                py = py.wrapping_add(rd.get_i());
                 if !(0..1 << 16).contains(&px) || !(0..1 << 16).contains(&py) {
                     bail!("ID map page: tile out of range");
                 }
@@ -975,6 +997,8 @@ pub struct Store {
     /// Fault injection for the crash test: abort in the middle of this
     /// write call (`MOSAIC_CRASH_AT_WRITE`).
     crash_at: u64,
+    /// A new file not yet in place.
+    pending: Option<Pending>,
 }
 
 fn env_u64(name: &str, default: u64) -> u64 {
@@ -988,17 +1012,111 @@ fn crash_at_from_env() -> u64 {
     env_u64("MOSAIC_CRASH_AT_WRITE", 0)
 }
 
+/// For the crash test: a reader that has opened the file creates
+/// `<MOSAIC_HOLD_READ>.held`, then waits (at most ten minutes) until
+/// `MOSAIC_HOLD_READ` exists, so that writers can crash and recover while
+/// it holds its generation.
+fn hold_from_env() {
+    let Some(go) = std::env::var_os("MOSAIC_HOLD_READ") else {
+        return;
+    };
+    let mut held = go.clone();
+    held.push(".held");
+    std::fs::write(&held, b"").ok();
+    let t0 = std::time::Instant::now();
+    while !Path::new(&go).exists() && t0.elapsed().as_secs() < 600 {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
+/// A file being built under a temporary name, renamed over its target by
+/// the first commit. Dropped before that, it is removed.
+struct Pending {
+    tmp: std::path::PathBuf,
+    target: std::path::PathBuf,
+}
+
+impl Pending {
+    /// Move the file into place, and make the rename durable.
+    fn persist(mut self, sync: bool) -> Result<()> {
+        std::fs::rename(&self.tmp, &self.target)
+            .with_context(|| format!("rename {} to {}", self.tmp.display(), self.target.display()))?;
+        self.tmp.clear();
+        if sync {
+            let dir = match self.target.parent() {
+                Some(d) if !d.as_os_str().is_empty() => d,
+                _ => Path::new("."),
+            };
+            File::open(dir)
+                .and_then(|d| d.sync_all())
+                .with_context(|| format!("sync {}", dir.display()))?;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Pending {
+    fn drop(&mut self) {
+        if !self.tmp.as_os_str().is_empty() {
+            std::fs::remove_file(&self.tmp).ok();
+        }
+    }
+}
+
+/// Open a new file for `Store::create`: under a temporary name next to the
+/// target (the file a symbolic link names), so that a build that fails,
+/// for example on a full disk, leaves a file that was there as it was.
+/// Where no other file can be made (a directory that cannot be written),
+/// the target itself is truncated, as before.
+fn create_file(path: &Path) -> Result<(File, Option<Pending>)> {
+    let target = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let mut name = target.file_name().map(|n| n.to_os_string()).unwrap_or_default();
+    name.push(format!(".{}.tmp", std::process::id()));
+    let tmp = target.with_file_name(name);
+    let open_tmp = || OpenOptions::new().read(true).write(true).create_new(true).open(&tmp);
+    let r = match open_tmp() {
+        // Left by a process of the same ID that was killed.
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            std::fs::remove_file(&tmp).ok();
+            open_tmp()
+        }
+        r => r,
+    };
+    match r {
+        Ok(f) => {
+            let pending = Pending { tmp, target };
+            if let Ok(md) = std::fs::metadata(&pending.target) {
+                f.set_permissions(md.permissions()).ok();
+            }
+            Ok((f, Some(pending)))
+        }
+        Err(e) if matches!(e.raw_os_error(), Some(libc::EACCES | libc::EPERM | libc::EROFS)) => {
+            let f = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(path)
+                .with_context(|| format!("create {}", path.display()))?;
+            Ok((f, None))
+        }
+        Err(e) => Err(e).with_context(|| format!("create {}", tmp.display())),
+    }
+}
+
 impl Store {
+    /// A new, empty file at `path`. Until the first commit it is written
+    /// under a temporary name, and a file that was at `path` stays as it
+    /// was; the first commit replaces it.
     pub fn create(path: &Path, target_weight: u32) -> Result<Store> {
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(path)
-            .with_context(|| format!("create {}", path.display()))?;
-        // Truncating is reuse of everything: not while anyone reads.
-        let w = crate::lock::Writer::acquire(path, &file)?;
+        let (file, pending) = create_file(path)?;
+        // Replacing the file is reuse of everything: not while anyone
+        // reads. The lock is taken for the file that is there now, so that
+        // this process's readers of it are seen; the first commit moves it
+        // to the new file.
+        let old = pending.as_ref().and_then(|_| File::open(path).ok());
+        let w = crate::lock::Writer::acquire(path, old.as_ref().unwrap_or(&file))?;
+        drop(old);
         if let Some(g) = w.oldest_reader()? {
             bail!("{} is being read (generation {g}); not replacing it", path.display());
         }
@@ -1029,6 +1147,7 @@ impl Store {
             written: [0; 3],
             writes: AtomicU64::new(0),
             crash_at: crash_at_from_env(),
+            pending,
         })
     }
 
@@ -1131,9 +1250,13 @@ impl Store {
             written: [0; 3],
             writes: AtomicU64::new(0),
             crash_at: crash_at_from_env(),
+            pending: None,
         };
 
         s.load_space()?;
+        if !writable {
+            hold_from_env();
+        }
         Ok(s)
     }
 
@@ -1152,8 +1275,19 @@ impl Store {
         let mut a = Allocator::load_snapshot(&raw)?;
         let mut segs: Vec<(Extent, u32, Vec<u8>)> = Vec::new();
         let (mut e, mut used) = (self.sb.root(ROOT_JOURNAL), self.sb.journal_used);
+        // Segments are extents of the file and do not share space: a chain
+        // that comes back to a segment, or holds more bytes than the file,
+        // is damaged, and is not followed round and round.
+        let mut seen = std::collections::HashSet::new();
+        let mut total = 0u64;
         while !e.is_null() {
-            if used > e.len || e.off + e.len as u64 > self.sb.file_end || segs.len() as u64 > self.sb.file_end / UNIT {
+            total = total.saturating_add(e.len as u64);
+            if used > e.len
+                || e.off < DATA_START
+                || e.off.checked_add(e.len as u64).is_none_or(|x| x > self.sb.file_end)
+                || total > self.sb.file_end
+                || !seen.insert(e.off)
+            {
                 bail!("free-space journal: bad segment pointer");
             }
             let b = self.read_ext(Extent { off: e.off, len: used })?;
@@ -1171,16 +1305,17 @@ impl Store {
             }
         }
         self.journal = segs.into_iter().map(|(e, u, _)| (e, u)).collect();
-        if a.end_units * UNIT != self.sb.file_end {
+        if a.end_units.checked_mul(UNIT) != Some(self.sb.file_end) {
             bail!(
-                "free space ends at {}, the superblock says {}",
-                a.end_units * UNIT,
+                "free space ends at unit {}, the superblock says byte {}",
+                a.end_units,
                 self.sb.file_end
             );
         }
         // What the last commits released is free unless a reader still
         // uses a generation from before them.
         a.retire(self.retire_below()?);
+        a.check().context("free space after the journal")?;
         a.committed(self.sb.generation);
         self.alloc = a;
         Ok(())
@@ -1467,7 +1602,7 @@ impl Store {
 
     /// Make everything written since the last commit the current state.
     pub fn commit(&mut self) -> Result<()> {
-        let gen = self.sb.generation + 1;
+        let gen = self.sb.generation.checked_add(1).context("generation counter exhausted")?;
         // Every tree's nodes into one region.
         let mut w = TreeWriter::new(&self.src, &mut self.alloc, &self.writes, self.crash_at, &mut self.written, 2);
         self.dir.tree.commit(gen, &mut w)?;
@@ -1496,6 +1631,12 @@ impl Store {
         if self.sync {
             self.src.file.sync_data().context("sync superblock")?;
         }
+        if let Some(p) = self.pending.take() {
+            p.persist(self.sync)?;
+            if let Role::Writer(w) = &self.role {
+                w.rekey(&self.src.file)?;
+            }
+        }
         self.alloc.committed(self.sb.generation);
         let below = self.retire_below()?;
         self.alloc.retire(below);
@@ -1507,7 +1648,7 @@ impl Store {
     fn retire_below(&self) -> Result<u64> {
         match &self.role {
             Role::Writer(w) => w.retire_below(self.sb.generation),
-            Role::Reader(_) => Ok(self.sb.generation + 1),
+            Role::Reader(_) => Ok(self.sb.generation.saturating_add(1)),
         }
     }
 
@@ -1837,6 +1978,48 @@ mod tests {
             at += l;
         }
         assert_eq!(at * UNIT, s.sb.file_end);
+    }
+
+    /// Found by review: a journal segment that named itself as the one
+    /// before it was followed round and round, each time reading it again,
+    /// until the count of segments passed the file's size in units.
+    #[test]
+    fn journal_cycles_are_errors() {
+        let dir = std::env::temp_dir().join(format!("mosaic-cycle-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("t.mosaic");
+        let mut s = Store::create(&path, 65536).unwrap();
+        for i in 0..3 {
+            let e = s.write_new(&[i as u8; 100], 0).unwrap();
+            s.dir.set(Tile::new(16, i, 7), e).unwrap();
+            s.commit().unwrap();
+        }
+        let (e, used) = (s.sb.root(ROOT_JOURNAL), s.sb.journal_used);
+        assert!(!e.is_null());
+        drop(s);
+        use std::os::unix::fs::FileExt;
+        let f = OpenOptions::new().write(true).open(&path).unwrap();
+        f.write_all_at(&space::segment_header(e.off, e.len, used), e.off).unwrap();
+        drop(f);
+        for writable in [false, true] {
+            let err = format!("{:#}", Store::open(&path, writable).err().unwrap());
+            assert!(err.contains("bad segment pointer"), "{err}");
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Found by review: a writer has no bounds on what it reads, and a
+    /// damaged pointer of 4 GiB was allocated before the read failed.
+    #[test]
+    fn reads_past_the_file_are_refused_before_allocating() {
+        let dir = std::env::temp_dir().join(format!("mosaic-bigread-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = Source::create(&dir.join("t")).unwrap();
+        src.write_at(&[1; 100], DATA_START).unwrap();
+        assert_eq!(src.read(Extent { off: DATA_START, len: 100 }).unwrap(), vec![1; 100]);
+        let err = src.read(Extent { off: DATA_START, len: u32::MAX }).unwrap_err().to_string();
+        assert!(err.contains("past the end of the file"), "{err}");
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

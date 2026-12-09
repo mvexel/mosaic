@@ -133,6 +133,10 @@ pub fn assemble(b: &Batch, row: u32) -> Vec<u32> {
 pub fn expand(b: &Batch, row: u32) -> Vec<(bool, Vec<i32>, Vec<i32>)> {
     let words = &b.ring[b.r_ring[row as usize].range()];
     let base = b.r_mem[row as usize].start as usize;
+    // A recipe names each member once. A damaged one that names a member
+    // again, or one of another relation, is not followed: repeating one
+    // long member could make the rings far larger than the relation.
+    let mut used = vec![false; b.r_mem[row as usize].len as usize];
     let mut out = Vec::new();
     let Some((&head, mut rest)) = words.split_first() else {
         return out;
@@ -147,6 +151,10 @@ pub fn expand(b: &Batch, row: u32) -> Vec<(bool, Vec<i32>, Vec<i32>)> {
         }
         let (mut lons, mut lats) = (Vec::new(), Vec::new());
         for &p in &r[..n] {
+            let Some(u) = used.get_mut((p >> 1) as usize).filter(|u| !**u) else {
+                continue;
+            };
+            *u = true;
             let m = base + (p >> 1) as usize;
             let Some(g) = b.m_geom.get(m).map(|s| s.range()) else {
                 continue;
@@ -206,6 +214,32 @@ mod tests {
         let shell = rings.iter().find(|r| !r.0).unwrap();
         assert_eq!(shell.1, vec![0, 10, 10, 0, 0]);
         assert_eq!(shell.2, vec![0, 0, 10, 10, 0]);
+    }
+
+    /// Found by review: a damaged recipe that named one member many times
+    /// made rings of that member's vertices over and over, and one that
+    /// named a member past the relation's own took another relation's.
+    /// Each member is now followed once, and only the relation's own.
+    #[test]
+    fn damaged_recipes_stay_small() {
+        let mut b = Batch::new();
+        b.push_rel(1, Meta::default());
+        b.push_member(MEMBER_WAY, 10, 0);
+        for (x, y) in [(0, 0), (10, 0), (10, 10)] {
+            b.push_member_coord(x, y);
+        }
+        let mut words = vec![1 << 1, 1002 << 1];
+        words.extend(std::iter::repeat_n(0u32, 1000));
+        words.extend([1 << 1, 7 << 1]);
+        b.set_rings(&words);
+        b.push_rel(2, Meta::default());
+        b.push_member(MEMBER_WAY, 11, 0);
+        for (x, y) in [(5, 5), (6, 6)] {
+            b.push_member_coord(x, y);
+        }
+        let rings = expand(&b, 0);
+        assert_eq!(rings.len(), 1);
+        assert_eq!(rings[0].1, vec![0, 10, 10]);
     }
 
     #[test]

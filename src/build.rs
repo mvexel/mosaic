@@ -1448,13 +1448,15 @@ mod tests {
             assert_eq!(std::fs::read(&f).unwrap(), bytes, "{name}");
         }
 
-        // An empty file, and what an interrupted build leaves: an empty
-        // or sparse file and a lock file that names it.
+        // An empty file, and what an interrupted build leaves when it
+        // writes in place, because it cannot write a temporary file next
+        // to the output: an empty or sparse file and a lock file that
+        // names it. Store::create takes the lock for the file at the path.
         let out = dir.join("out.mosaic");
         std::fs::write(&out, b"").unwrap();
         build(&input, &out, &o).unwrap();
         for len in [100u64, 1 << 20] {
-            std::fs::remove_file(&out).unwrap();
+            std::fs::write(&out, b"").unwrap();
             drop(Store::create(&out, 8192).unwrap());
             let f = std::fs::OpenOptions::new().write(true).open(&out).unwrap();
             f.set_len(len).unwrap();

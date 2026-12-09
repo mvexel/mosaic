@@ -437,6 +437,29 @@ impl PbfIndex {
         self.first_rel..self.blobs.len()
     }
 
+    /// An index of the given data blobs, without a header and without the
+    /// search for the type ranges: every range holds every blob. For tests
+    /// that read the blocks of a file whose header is damaged.
+    #[cfg(test)]
+    pub fn of_blobs(path: &Path, blobs: Vec<u64>) -> Result<PbfIndex> {
+        let file = File::open(path).with_context(|| format!("open {}", path.display()))?;
+        let len = file.metadata().context("file size")?.len();
+        let n = blobs.len();
+        Ok(PbfIndex {
+            path: path.to_path_buf(),
+            file,
+            len,
+            blobs,
+            first_way: 0,
+            first_rel: 0,
+            node_end: n,
+            way_end: n,
+            repl_seq: 0,
+            repl_ts: 0,
+            repl_url: String::new(),
+        })
+    }
+
     /// Run `work` on every block of `range` in parallel and hand the results
     /// to `consume` in file order.
     pub fn ordered<T: Send>(

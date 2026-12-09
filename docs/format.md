@@ -454,7 +454,10 @@ as long as the extents of G are not reused. Extents released by commit g
 were in use at generation g − 1, so the writer makes them free only when
 no reader uses a generation below g. Readers say which generation they use
 in a lock file next to the data file, named after it with `.lock`
-appended:
+appended. The name is the one the data file was opened by; a symbolic
+link is not resolved. Processes that open one file by different names
+use different lock files and do not see each other, so a file that is
+written while it is read must be opened by one name.
 
 | Offset | Size | Field |
 |-------:|-----:|-------|
@@ -469,6 +472,15 @@ appended:
 Device and inode are those of the data file, and a header that names
 another file is rewritten. All fields are read and
 written as aligned 64-bit atomics through a shared mapping.
+
+A process does not write to a lock file it cannot trust: a symbolic link,
+something that is not a regular file, a file whose header is neither the
+magic nor zeros and whose size is not that of a lock file, or a lock file
+of another version. Reader and writer alike report an error and leave it
+as it is. They do not fall back to `MOSAIC_LOCK_DIR` or to an unregistered
+read, since a writer that uses the lock file would not see them. A file of
+the lock file's size with a damaged header is a lock file, and is
+rewritten; its slots count only while another process holds their locks.
 
 - **Writer.** Holds a write lock on byte 32 for as long as it has the file
   open; a second writer finds it taken and is refused. It takes the lock
