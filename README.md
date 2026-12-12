@@ -1,16 +1,18 @@
 # Mosaic
 
-This project was borne out of my various frustrations with the OSM PBF file format. While PBF is efficient, it lacks spatial indexing and full geometry access, making it unusable for most practical applications. Mosaic addresses these issues, at the cost of file size and resources needed to create a `.mosaic` file.
+> This project was borne out of my various frustrations with the OSM PBF file format. While PBF is efficient, it lacks spatial indexing and full geometry access, making it unusable for most practical applications. Mosaic addresses these issues, at the cost of file size and the resources needed to create large `.mosaic` files. Common operations such as updating, diffing, extracting and filtering are very quick. The actual implementation of the library and the cli tool are mostly done by coding agents. I am releasing it here with no license attached, because I honestly do not know what kind of license would befit an LLM-coded project. It stands on the shoulders of the anonymous giants of actual OSS development.
 
 ## What is Mosaic?
+
+Mosaic is a file format for OpenStreetMap data. A
+Mosaic file keeps its data by place, carries the geometry of ways and
+relations inline, and is updated in place from replication diffs.
 
 This repository owns the Mosaic format specification and Rust storage library.
 The [mosaic-tool repository](https://github.com/mvexel/mosaic-tool) owns the
 `mosaic` command-line tool, its tests, installation and releases.
 
-Mosaic is a file format for OpenStreetMap data. A
-Mosaic file keeps its data by place, carries the geometry of ways and
-relations inline, and is updated in place from replication diffs.
+## Why Mosaic?
 
 Use it in place of a PBF when you keep a regional extract current and
 read areas out of it:
@@ -70,10 +72,9 @@ automatically update the tool.
 - [docs/format.md](docs/format.md): the file format, version 1.0.
 - [docs/report.md](docs/report.md): what was measured on California, the
   United States, Europe and the planet, and how (historical measurements).
-- [docs/v1-plan.md](docs/v1-plan.md): archived format-v1 implementation plan.
 - [CHANGELOG.md](CHANGELOG.md): what changed in each release.
 - [CONTRIBUTING.md](CONTRIBUTING.md): tests, scripts and benchmarks.
 
 ## License
 
-ISC. See [LICENSE](LICENSE).
+Who the hell knows.
