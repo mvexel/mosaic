@@ -1,5 +1,10 @@
 # Freeze the Mosaic v1 file format
 
+> Archived implementation plan. This records the design and rollout of format
+> v1; it is not the current task list or installation guide. See the
+> [library guide](../README-library.md) and
+> [mosaic-tool](https://github.com/mvexel/mosaic-tool) for current interfaces.
+
 ## Context
 
 `docs/format.md` describes `MOSAIC03`, a research format that "will change,

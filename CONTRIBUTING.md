@@ -7,19 +7,22 @@ on it.
 This repository builds the format library exposed through `src/lib.rs`.
 The executable and all command-line tests belong in
 [mosaic-tool](https://github.com/mvexel/mosaic-tool). Its vendored engine snapshot
-is tracked in that repository's `vendor/README.md`.
+is tracked in that repository's
+[vendor/README.md](https://github.com/mvexel/mosaic-tool/blob/main/vendor/README.md).
+Library changes do not reach that snapshot automatically.
 
 ## Build and test
 
 ```bash
-cargo build --release
-cargo test --release
-cargo clippy --release --all-targets -- -D warnings
+cargo build --release --locked
+cargo test --release --locked
+cargo clippy --release --locked --all-targets -- -D warnings
 cargo fmt --check
 ```
 
-CI runs these checks, plus library-only compilation and package verification, on Linux and macOS for every push to `main` and every
-pull request (`.github/workflows/ci.yml`).
+CI compiles the library, verifies the package, and runs formatting, Clippy and
+tests on Linux and macOS for every push to `main` and every pull request
+([workflow](.github/workflows/ci.yml)).
 
 `apply_tests.rs` grows a file from nothing with random diffs and compares it
 with an in-memory model after every commit. The command-line tests in
@@ -31,8 +34,9 @@ envelopes, superblocks, free space, osmChange, PBF, and whole files.
 `scripts/fuzz.sh 900` runs each for 15 minutes. Inputs that made a target
 fail are kept in `fuzz/regressions`, and each fix has a test.
 `tests/regressions` links to that directory so Cargo includes the regression
-inputs in the published package (Cargo excludes the nested `fuzz` workspace). `cargo test`
-replays them as well (`golden_tests::fuzz_regressions`), in a child process
+inputs in the crate archive (Cargo excludes the nested `fuzz` workspace).
+`cargo test` replays them as well (`golden_tests::fuzz_regressions`), in a child
+process
 that skips checksums, as the fuzz build does (`MOSAIC_TEST_NO_SUMS`, read in
 test builds only).
 
@@ -44,7 +48,10 @@ alters the bytes of a build must say why.
 
 These commands are provided by `mosaic-tool`, including the commands hidden
 from its `--help`. Build that tool with the library snapshot under test before
-using these commands or the scripts below:
+using these commands or the scripts below. Follow the tool's vendoring guide to
+refresh its engine, then build it in the tool checkout with
+`cargo build --release --locked`. Pass that executable to scripts that accept a
+binary argument, or set `MOSAIC` for scripts that read it from the environment:
 
 ```bash
 # Read benchmarks: decode everything, or geometry only; the same totals
@@ -100,7 +107,9 @@ otherwise:
 | `scripts/apply-summary.py` | Per-commit statistics of `apply --stats` in one table |
 | `scripts/report-numbers.py` | Medians, ratios and the planet projection, from the stage logs |
 
-The scripts need osmium, GNU time and `shuf`. Of the stages of
+The CLI-based scripts require a `mosaic-tool` executable with the intended engine
+snapshot; this library checkout does not produce a binary. The comparison and
+benchmark scripts also need osmium, GNU time and `shuf`. Of the stages of
 `evidence.sh`, the two `pinned` ones also need `taskset`, and `uslowmem`
 needs `systemd-run --user` with the memory controller.
 
@@ -128,11 +137,13 @@ Binary releases are maintained in the `mosaic-tool` repository.
 Publication has not been performed. When publication is authorized:
 
 1. Review and commit the release changes. The package should come from a clean
-   worktree; do not use `--allow-dirty` for the real upload. Move its changelog
-   notes into the release entry, and ensure the package version is unused.
+   worktree; do not use `--allow-dirty` for the real upload. Put the library's
+   release notes in a new entry distinct from the historical reference-tool
+   0.1.0 release, and ensure the package version is unused on crates.io.
 2. Run the normal checks above, then `cargo publish --dry-run --locked`.
    `cargo package --list` shows the upload contents: sources, format spec,
-   golden fixtures and fuzz regressions, with no generated lock files or tools.
+   golden fixtures and fuzz regressions, with no generated `.mosaic.lock` files,
+   reference executable or scripts. `Cargo.lock` remains included.
 3. Sign in to crates.io, verify the account email, create a publishing token and
    run `cargo login` locally. Keep the token out of source files and command-line
    arguments.

@@ -8,6 +8,12 @@ use crate::{
 use anyhow::{bail, Result};
 use std::{collections::BTreeMap, path::Path};
 
+/// Write an osmChange that reconstructs `after`'s elements when applied to
+/// `before`. Both inputs are Mosaic files; replication state is not transferred.
+///
+/// The output must not already exist. A `.gz` extension selects gzip; other
+/// extensions produce plain XML. This operation holds both snapshots' elements
+/// in memory and rejects modified elements whose version/timestamp goes backward.
 pub fn derive(before: &Path, after: &Path, output: &Path) -> Result<()> {
     crate::pbfwrite::check_output(before, output)?;
     crate::pbfwrite::check_output(after, output)?;

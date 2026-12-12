@@ -1,5 +1,9 @@
 # Mosaic file format
 
+Implementation notes in this specification refer to the `mosaic-osm` Rust
+library in this repository. The `mosaic` executable is maintained separately in
+[mosaic-tool](https://github.com/mvexel/mosaic-tool).
+
 Version of this document: 1.0. It describes format version 1.0, which is
 frozen: section 9 says what a later version may change. Files of the
 research prototype (magic `MOSAIC03`) are not version 1 and must be built
@@ -92,8 +96,9 @@ member + 4 per member vertex). The bound on a block is 65 536 by default.
 The bulk build chooses roots top-down. For a tile, if the weight of
 everything homed in its subtree is at most the bound, the subtree is one
 block of that tile. Otherwise the elements homed exactly at the tile stay
-with the tile and each child is treated in turn. The reference implementation's build
-sorts its input into the tiles of zoom 11 first (`--part-zoom`). It applies
+with the tile and each child is treated in turn. The Mosaic library's build
+sorts its input into partition tiles first (`build::BuildOpts::part_zoom`,
+11 by default in `mosaic-tool`). It applies
 the rule to each of them, and once more from the world tile to the features
 homed above zoom 11. A sparse area that would fit one block of a larger
 tile therefore gets a block for each zoom-11 tile that has data.
@@ -322,7 +327,7 @@ superblock gives the root and the height (0 for an empty tree, 1 for a
 single leaf); the root's own generation is not checked.
 
 How large nodes are is the writer's choice, up to 64 KiB inflated; a larger
-node makes the file invalid. The reference implementation writes leaves of about 2 KiB and inner nodes
+node makes the file invalid. The Mosaic library writes leaves of about 2 KiB and inner nodes
 of about 4 KiB before compression, splits nodes that grow past that, and
 merges a node that shrinks below a quarter of it with a neighbour. A commit
 rewrites the leaves that change and the inner nodes on their paths, and
@@ -420,7 +425,7 @@ end. A record lists, among its allocations, the segment it opened, if any.
 
 A commit appends one record after the committed bytes of the newest
 segment, or opens a new segment when the record does not fit. When the
-journal would grow past twice the snapshot (the reference implementation
+journal would grow past twice the snapshot (the Mosaic library
 also waits until it holds 1 MiB), the commit instead writes a new snapshot
 that describes the state after the commit, and releases the old snapshot
 and all segments. A
@@ -577,7 +582,7 @@ Of the format:
 - Elements without geometry are grouped 4096 IDs to a tile and are found by
   ID only.
 
-Of the reference implementation, not of the format:
+Limits of the Mosaic library implementation, not of the format:
 
 - Blocks are never merged. A region that loses most of its data keeps small
   blocks.
@@ -627,7 +632,7 @@ A writer:
   set only feature bits it implements.
 - MAY choose block bounds, node sizes, compression levels and where in
   the file extents go. Two files with the same elements MAY differ in
-  bytes. The reference implementation's bulk build gives the same bytes
+  bytes. The Mosaic library's bulk build gives the same bytes
   for the same input and options, whatever the number of threads; that is
   a property of the implementation, not of the format.
 

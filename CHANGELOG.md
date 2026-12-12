@@ -2,21 +2,46 @@
 
 All notable changes to Mosaic are listed here. Versions follow
 [Semantic Versioning](https://semver.org); before 1.0, a minor version may
-change the command line. The file format has its own version
+change the Rust API. Command-line changes are tracked in
+[mosaic-tool](https://github.com/mvexel/mosaic-tool/blob/main/CHANGELOG.md).
+The file format has its own version
 ([docs/format.md](docs/format.md)), and files of format 1.0 stay readable.
 
 ## Unreleased
 
-- Expose the format engine as the `mosaic-osm` library (Rust crate `mosaic`),
-  with a library-focused README and packaged regression fixtures.
-- Remove the reference CLI, its clap dependency, duplicate command-line tests
-  and binary-release workflow. `mosaic-tool` owns the executable and its tests.
-- Add library support for deriving an applicable `.osc` or `.osc.gz` diff
-  between two Mosaic snapshots.
+The first crates.io library release is prepared but has not been published.
+The historical `v0.1.0` release below predates the library/CLI split.
+
+### Added
+
+- `mosaic-osm` library package, imported as `mosaic`, exposing the format engine.
+  Its Rust module API is experimental; the on-disk format remains 1.0.
+- Library support for deriving an applicable `.osc` or `.osc.gz` diff between
+  two Mosaic snapshots, including element additions, modifications and deletions.
+- Library usage documentation, package verification in CI, and regression
+  fixtures included in the crate archive.
+
+### Changed
+
+- [mosaic-tool](https://github.com/mvexel/mosaic-tool) now owns the `mosaic`
+  executable, installation instructions and command-line tests. It currently
+  vendors an engine snapshot; it does not automatically track library changes.
+- Library release instructions use `mosaic-osm-vVERSION` tags separately from
+  the historical executable release tags.
+- Label the research report, implementation plan and measurement evidence as
+  historical; point current development and installation instructions to the
+  library and separate tool repositories.
+
+### Removed
+
+- Reference CLI, `reference-cli` feature, clap dependency, duplicate CLI tests
+  and binary-release workflow from this repository. Cargo builds only the library.
 
 ## [0.1.0] - 2026-12-09
 
-The first release. It writes and reads format 1.0. You can build a Mosaic file from an extract, keep it
+The first release of the former combined format/reference-tool repository.
+The commands and known limits in this entry describe that release, not the
+current library API. It writes and reads format 1.0. You can build a Mosaic file from an extract, keep it
 current from replication diffs, and extract or export PBFs from it, on
 Linux and macOS, for extracts up to the size of the United States or
 Europe.

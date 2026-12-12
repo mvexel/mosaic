@@ -4,10 +4,17 @@
 place, with inline way/relation geometry and atomic updates from osmChange diffs.
 The crate's Rust import name is `mosaic`.
 
+The first crates.io release is prepared but has not been published. For now,
+clone this repository and use a local dependency from a sibling Rust project:
+
 ```toml
 [dependencies]
-mosaic = { package = "mosaic-osm", version = "0.1" }
+mosaic = { package = "mosaic-osm", path = "../mosaic" }
+anyhow = "1"
 ```
+
+After publication, replace `path = "../mosaic"` with `version = "0.1"`.
+The example below uses `anyhow` for error handling:
 
 ```rust,no_run
 use mosaic::{store::Store, verify};
@@ -38,13 +45,14 @@ versioned and frozen at 1.0. Existing format 1.0 files stay readable.
 - `verify`: validate geometry, references, indexes and allocation.
 
 See the [format specification](https://github.com/mvexel/mosaic/blob/main/docs/format.md)
-and the module documentation for details. The separate `mosaic-tool` repository
-owns the user-facing CLI. This crate provides the shared format engine; it does
-not require or launch a separate executable.
+and the module documentation for details. Generate the API docs locally with
+`cargo doc --locked --no-deps --open`.
 
 This repository builds only the Rust library. For the `mosaic` executable,
 installation instructions and command-line tests, use
-[mosaic-tool](https://github.com/mvexel/mosaic-tool).
+[mosaic-tool](https://github.com/mvexel/mosaic-tool). The tool currently vendors
+an engine snapshot, so library changes reach it only when that snapshot is
+updated. This crate does not launch or require the executable.
 
 ```sh
 cargo build --release
@@ -56,7 +64,10 @@ cargo test --locked
 Linux or macOS, stable Rust, and a C compiler for bundled compression/TLS sources.
 PBF builds need memory proportional to the input; whole-planet builds are not yet
 supported. Deriving changes holds snapshot elements in memory and requires
-forward version/timestamp order. It preserves elements, not replication state.
+forward version/timestamp order. The output path must be new; `.gz` selects gzip
+compression, otherwise output is plain osmChange XML. Derivation preserves
+elements, not replication state.
+
 File readers pin a generation; call `finish_read` to report read errors before
 releasing it.
 

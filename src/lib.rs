@@ -1,7 +1,10 @@
 //! Mosaic format 1.0 implementation and storage operations.
 //!
 //! Package name: `mosaic-osm`; Rust import name: `mosaic`.
-//! This crate supplies the format engine used by the separate mosaic-tool CLI.
+//! This repository builds only the format library. The separate
+//! [mosaic-tool](https://github.com/mvexel/mosaic-tool) repository owns the
+//! executable and currently vendors a snapshot of this engine. Library changes
+//! reach the tool when its snapshot is updated.
 //!
 //! ```no_run
 //! use mosaic::{store::Store, verify};

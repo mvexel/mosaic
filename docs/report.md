@@ -1,5 +1,10 @@
 # Mosaic: what was measured
 
+> Historical measurement report. Results and implementation limitations below
+> describe the measured research prototype, not a fresh benchmark of the current
+> library. For current usage, see the [library guide](../README-library.md) and
+> [mosaic-tool](https://github.com/mvexel/mosaic-tool).
+
 Mosaic is a prototype of an OpenStreetMap file format that is stored by
 place, carries the geometry of ways and relations inline and is updated in
 place from replication diffs. [format.md](format.md) describes it. This
@@ -1036,10 +1041,16 @@ builder useless, not wrong.
 
 ## 9. Reproducing
 
-```bash
-cargo build --release
+The commands below run the scripts in this repository using an external
+`mosaic-tool` executable. Build that tool with the engine snapshot being
+measured, following its vendoring guide. Reproducing the historical figures
+requires the original measured implementation and inputs; a current engine
+produces new measurements. `cargo build` in this library repository does not
+produce a `mosaic` executable.
 
-export MOSAIC=$PWD/target/release/mosaic WORK=/scratch/mosaic
+```bash
+export MOSAIC=/absolute/path/to/mosaic-tool/target/release/mosaic
+export WORK=/scratch/mosaic
 export CA_PBF=california.osm.pbf CA_POLY=california.poly
 export US_PBF=us.osm.pbf US_POLY=us.poly PLANET=planet.osm.pbf
 export HOURS=diffs/hour MINUTES=diffs/minute   # from scripts/fetch-diffs.sh

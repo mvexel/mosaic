@@ -30,12 +30,15 @@ read areas out of it:
 
 A Mosaic file is about 1.6 times the size of the PBF. The Rust library exposes
 its format engine directly; its module API is experimental in 0.1.
+The performance and size figures above come from the historical
+[measurement report](docs/report.md), rather than guarantees for every dataset.
 
 ## Rust library
 
 The library package is `mosaic-osm`, imported as `mosaic`. See
 [README-library.md](README-library.md) for usage, API status and limitations.
-This repository builds only the library:
+The first crates.io publication is still pending; the usage guide shows a local
+path dependency. This repository builds only the library:
 
 ```sh
 cargo build --release
@@ -46,16 +49,19 @@ cargo test --locked
 
 Use [mosaic-tool](https://github.com/mvexel/mosaic-tool) for PBF conversion,
 osmChange application and derivation, polygon/bbox extraction, validation and
-replication updates. Its README documents installation and all commands.
+replication updates. Its README documents installation and all commands. The
+tool currently vendors an engine snapshot, so updates to this repository do not
+automatically update the tool.
 
 ## Requirements and limits
 
-- Linux or macOS.
+- Linux or macOS, stable Rust and a C compiler for bundled compression/TLS code.
 - Memory for a build grows with the extract: about 2 GiB for Utah, about
   16 GiB for the United States. Updates, extracts and exports need far
   less.
 - Disk: the file is about 1.6 times the PBF, and a build needs about as
-  much again for scratch files (`--tmp DIR` puts them elsewhere).
+  much again for scratch files. Set `build::BuildOpts::tmp` in the library, or
+  `--tmp DIR` in `mosaic-tool`, to put them elsewhere.
 - The whole planet is not supported yet: its build needs about 80 GiB of
   memory or more.
 
@@ -63,7 +69,8 @@ replication updates. Its README documents installation and all commands.
 
 - [docs/format.md](docs/format.md): the file format, version 1.0.
 - [docs/report.md](docs/report.md): what was measured on California, the
-  United States, Europe and the planet, and how.
+  United States, Europe and the planet, and how (historical measurements).
+- [docs/v1-plan.md](docs/v1-plan.md): archived format-v1 implementation plan.
 - [CHANGELOG.md](CHANGELOG.md): what changed in each release.
 - [CONTRIBUTING.md](CONTRIBUTING.md): tests, scripts and benchmarks.
 
