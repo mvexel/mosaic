@@ -42,12 +42,13 @@ and the module documentation for details. The separate `mosaic-tool` repository
 owns the user-facing CLI. This crate provides the shared format engine; it does
 not require or launch a separate executable.
 
-The library builds by default. The optional `reference-cli` feature also builds
-this repository's reference `mosaic` executable and its command-line tests:
+This repository builds only the Rust library. For the `mosaic` executable,
+installation instructions and command-line tests, use
+[mosaic-tool](https://github.com/mvexel/mosaic-tool).
 
 ```sh
-cargo build --release --features reference-cli
-cargo test --locked --all-features
+cargo build --release
+cargo test --locked
 ```
 
 ## Requirements and limits

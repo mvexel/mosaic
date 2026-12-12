@@ -28,11 +28,11 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: rustfmt
         run: cargo fmt --check
-      - name: library without CLI dependencies
-        run: cargo check --locked --no-default-features
+      - name: library
+        run: cargo check --locked
       - name: package library
         run: cargo package --locked
       - name: clippy
-        run: cargo clippy --release --all-features --all-targets -- -D warnings
+        run: cargo clippy --release --all-targets -- -D warnings
       - name: test
-        run: cargo test --release --all-features
+        run: cargo test --release

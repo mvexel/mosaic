@@ -7,16 +7,12 @@ change the command line. The file format has its own version
 
 ## Unreleased
 
-- Prepare the first library release as `mosaic-osm` 0.1.0 (Rust crate `mosaic`),
-  with a library-focused README, packaged regression fixtures, and an optional
-  `reference-cli` feature. Default dependencies do not include clap.
-
-- Expose the format engine as a Rust library used by the separate `mosaic-tool`
-  repository; keep this repository's executable as the reference tool.
-
-- Add `derive-changes BEFORE AFTER OUTPUT` to produce `.osc` or `.osc.gz`
-  changes that can be applied to BEFORE to reconstruct AFTER's elements.
-- Add `validate` as an alias for `verify`.
+- Expose the format engine as the `mosaic-osm` library (Rust crate `mosaic`),
+  with a library-focused README and packaged regression fixtures.
+- Remove the reference CLI, its clap dependency, duplicate command-line tests
+  and binary-release workflow. `mosaic-tool` owns the executable and its tests.
+- Add library support for deriving an applicable `.osc` or `.osc.gz` diff
+  between two Mosaic snapshots.
 
 ## [0.1.0] - 2026-12-09
 
