@@ -549,7 +549,7 @@ fn coord(v: i32) -> String {
 /// Write changes as an osmChange document, in order.
 pub fn write(out: &mut impl Write, changes: &[Change]) -> Result<()> {
     let mut s = String::with_capacity(changes.len() * 200 + 128);
-    s.push_str("<?xml version='1.0' encoding='UTF-8'?>\n<osmChange version=\"0.6\" generator=\"mosaic-prototype\">\n");
+    s.push_str("<?xml version='1.0' encoding='UTF-8'?>\n<osmChange version=\"0.6\" generator=\"mosaic\">\n");
     for c in changes {
         let action = if c.delete { "delete" } else { "modify" };
         let name = ["node", "way", "relation"][c.kind as usize];

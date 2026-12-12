@@ -5,6 +5,19 @@ All notable changes to Mosaic are listed here. Versions follow
 change the command line. The file format has its own version
 ([docs/format.md](docs/format.md)), and files of format 1.0 stay readable.
 
+## Unreleased
+
+- Prepare the first library release as `mosaic-osm` 0.1.0 (Rust crate `mosaic`),
+  with a library-focused README, packaged regression fixtures, and an optional
+  `reference-cli` feature. Default dependencies do not include clap.
+
+- Expose the format engine as a Rust library used by the separate `mosaic-tool`
+  repository; keep this repository's executable as the reference tool.
+
+- Add `derive-changes BEFORE AFTER OUTPUT` to produce `.osc` or `.osc.gz`
+  changes that can be applied to BEFORE to reconstruct AFTER's elements.
+- Add `validate` as an alias for `verify`.
+
 ## [0.1.0] - 2026-12-09
 
 The first release. It writes and reads format 1.0. You can build a Mosaic file from an extract, keep it

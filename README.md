@@ -1,6 +1,16 @@
 # Mosaic
 
-Mosaic is a file format and a command-line tool for OpenStreetMap data. A
+This project was borne out of my various frustrations with the OSM PBF file format. While PBF is efficient, it lacks spatial indexing and full geometry access, making it unusable for most practical applications. Mosaic addresses these issues, at the cost of file size and resources needed to create a `.mosaic` file.
+
+## What is Mosaic?
+
+This repository owns the Mosaic format specification, Rust storage library and
+reference executable. The separate `mosaic-tool` repository owns the user-facing
+`mosaic` command-line tool, with its own package, tests and release lifecycle.
+The commands below also work in the reference executable and document the format
+engine's operations.
+
+Mosaic is a file format for OpenStreetMap data. A
 Mosaic file keeps its data by place, carries the geometry of ways and
 relations inline, and is updated in place from replication diffs.
 
@@ -21,10 +31,21 @@ read areas out of it:
   file was built from, with the diffs applied since.
 
 A Mosaic file is about 1.6 times the size of the PBF. To read the data in a
-program today you export or extract a PBF; a library to read Mosaic files
-directly is planned.
+program today you export or extract a PBF; the Rust library in `src/lib.rs` exposes the format engine directly. Its module
+API is experimental in 0.1; the separate CLI vendors a snapshot of it.
 
-## Install
+## Rust library
+
+The library package is `mosaic-osm`, imported as `mosaic`. See
+[README-library.md](README-library.md) for usage, API status and limitations.
+The default build compiles the library. Enable `reference-cli` to build this
+repository's reference executable.
+
+## Reference executable
+
+For the user-facing tool, install from the separate `mosaic-tool` repository
+with `cargo install --locked --path .` in that checkout. The instructions below
+install this repository's reference executable.
 
 ### Release binaries
 
@@ -51,7 +72,7 @@ zstd and ring are built from bundled C sources.
 ```bash
 cargo install --locked --git https://github.com/mvexel/mosaic --tag v0.1.0
 # or, in a clone:
-cargo build --release   # target/release/mosaic
+cargo build --release --features reference-cli   # target/release/mosaic
 ```
 
 ## Quick start
@@ -84,9 +105,15 @@ mosaic export monaco.mosaic monaco-today.osm.pbf
 | `apply FILE DIFF.osc.gz... [--state STATE.txt]` | Apply osmChange files you have, one commit each. |
 | `extract FILE OUT.osm.pbf --bbox W,S,E,N \| --polygon P` | Write an area to a PBF, with osmium's strategies: `simple`, `complete_ways` (the default) or `smart`. |
 | `export FILE OUT.osm.pbf` | Write every element to a PBF sorted by type and ID; `-` for standard output. |
+| `derive-changes BEFORE.mosaic AFTER.mosaic OUT.osc.gz` | Derive an applicable osmChange between two snapshots. |
 | `verify FILE` | Check a file against itself: geometry, indexes, free space. |
 | `stats FILE` | Show where the bytes of a file are. |
 | `check FILE REF.osm.pbf` | Compare the elements of a file with those of a PBF. |
+
+`validate` is an alias for `verify`. `derive-changes` holds snapshot elements in
+memory and requires changes to go forward in version/timestamp order. Its output
+must be a new `.osc` or `.osc.gz` file; apply it to a copy of BEFORE to obtain
+the elements of AFTER. Replication state is not copied.
 
 `mosaic help COMMAND` gives the options of each. `--jobs N` before the
 command sets the number of threads (by default, one per core).

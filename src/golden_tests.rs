@@ -319,7 +319,7 @@ fn fuzz_regressions() {
 
 fn regressions(target: &str) -> Vec<PathBuf> {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("fuzz/regressions")
+        .join("tests/regressions")
         .join(target);
     let mut v: Vec<PathBuf> = std::fs::read_dir(dir)
         .unwrap()

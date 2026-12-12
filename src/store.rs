@@ -557,6 +557,10 @@ impl Directory {
         self.tree.len() as usize
     }
 
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
     pub fn get(&self, addr: Tile) -> Result<Option<Extent>> {
         self.tree.get(dir_key(addr))
     }

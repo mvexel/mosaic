@@ -6,41 +6,10 @@
 // around here.
 #![allow(clippy::type_complexity, clippy::too_many_arguments)]
 
-mod apply;
-#[cfg(test)]
-mod apply_tests;
-mod batch;
-mod block;
-mod build;
-mod envelope;
-#[cfg(test)]
-mod export_tests;
-mod extract;
-#[cfg(test)]
-mod extract_tests;
-#[cfg(test)]
-mod golden_tests;
-mod lock;
-#[cfg(test)]
-mod lock_tests;
-mod nodeidx;
-mod osc;
-mod pbf;
-mod pbfwrite;
-mod polygon;
-mod regional;
-mod replication;
-mod rings;
-mod scan;
-mod sim;
-mod space;
-mod spill;
-mod store;
-mod tile;
-mod tree;
-mod util;
-mod varint;
-mod verify;
+use mosaic::{
+    apply, block, build, derive, extract, osc, pbfwrite, polygon, regional, replication, scan, sim,
+    store, tile, util, verify,
+};
 
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
@@ -190,6 +159,7 @@ enum Cmd {
     /// Compares inline geometry with the node records and checks the ID
     /// maps, the reference tree, block placement and free space. Reads
     /// every extent.
+    #[command(alias = "validate")]
     Verify {
         file: PathBuf,
         /// Heap memory to use, in MiB, roughly: the comparisons between
@@ -199,6 +169,13 @@ enum Cmd {
         /// read through a mapping, whose pages count in RSS as page cache.
         #[arg(long, default_value_t = verify::DEFAULT_BUDGET >> 20)]
         memory: u64,
+    },
+    /// Derive an osmChange between snapshots (holds elements in memory).
+    DeriveChanges {
+        before: PathBuf,
+        after: PathBuf,
+        /// New .osc or .osc.gz output file.
+        output: PathBuf,
     },
     /// Show where the bytes of a file are: blocks by zoom, indexes, free
     /// space.
@@ -721,6 +698,11 @@ fn main() -> Result<()> {
                 None,
             )?;
         }
+        Cmd::DeriveChanges {
+            before,
+            after,
+            output,
+        } => derive::derive(&before, &after, &output)?,
         Cmd::Verify { file, memory } => {
             let cpu0 = util::cpu_seconds();
             let t0 = Instant::now();

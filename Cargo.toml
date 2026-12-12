@@ -1,17 +1,54 @@
 [package]
-name = "mosaic"
+name = "mosaic-osm"
 version = "0.1.0"
 edition = "2021"
-publish = false
-description = "A file format and tool for OpenStreetMap data stored by place, with inline geometry, updated in place from replication diffs."
+repository = "https://github.com/mvexel/mosaic"
+homepage = "https://github.com/mvexel/mosaic"
+documentation = "https://docs.rs/mosaic-osm"
+readme = "README-library.md"
+keywords = ["openstreetmap", "osm", "geospatial", "mosaic"]
+categories = ["encoding", "science::geo"]
+include = [
+    "/src/**",
+    "/tests/*.rs",
+    "/tests/data/*.pbf",
+    "/tests/data/*.gz",
+    "/tests/data/*.mosaic",
+    "/tests/data/*.txt",
+    "/tests/regressions/**",
+    "/docs/format.md",
+    "/README-library.md",
+    "/LICENSE",
+    "/CHANGELOG.md",
+    "/Cargo.lock",
+]
+description = "Mosaic format library for spatially indexed OpenStreetMap data with inline geometry and atomic updates"
 license = "ISC"
 
 # A workspace of its own: not a member of any package above it.
 [workspace]
 
+[lib]
+name = "mosaic"
+path = "src/lib.rs"
+
+[[bin]]
+name = "mosaic"
+path = "src/main.rs"
+required-features = ["reference-cli"]
+
+[[test]]
+name = "cli"
+path = "tests/cli.rs"
+required-features = ["reference-cli"]
+
+[features]
+default = []
+reference-cli = ["dep:clap"]
+
 [dependencies]
 anyhow = "1"
-clap = { version = "4.5", features = ["derive"] }
+clap = { version = "4.5", features = ["derive"], optional = true }
 osmpbf = "0.3.8"
 zstd = "0.13"
 lz4_flex = { version = "0.12", default-features = false, features = ["std", "safe-decode"] }

@@ -361,7 +361,7 @@ mod tests {
 /// Damaged copies of good input, for tests that a parser returns an error
 /// and does not panic.
 #[cfg(test)]
-pub mod fuzz {
+pub(crate) mod fuzz {
     pub struct Rng(pub u64);
     impl Rng {
         pub fn next(&mut self) -> u64 {

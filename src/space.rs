@@ -683,7 +683,7 @@ mod tests {
     /// extents in the same space.
     #[test]
     fn fuzz_regressions() {
-        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/fuzz/regressions/free_space");
+        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/regressions/free_space");
         for f in std::fs::read_dir(dir).unwrap() {
             let p = f.unwrap().path();
             let data = std::fs::read(&p).unwrap();

@@ -60,6 +60,10 @@ impl Strings {
         self.ends.len()
     }
 
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
     pub fn heap_bytes(&self) -> usize {
         self.bytes.len() + self.ends.len() * 4 + self.table.len() * 4
     }

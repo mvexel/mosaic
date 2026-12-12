@@ -4,16 +4,21 @@ Mosaic is a crate of its own. It was first written on a branch of the
 cosmo repository, shares no code with cosmo, and nothing in cosmo depends
 on it.
 
+The user-facing CLI is maintained in the separate `mosaic-tool` repository.
+This crate exposes the shared format engine through `src/lib.rs`; `src/main.rs`
+is the reference executable. Changes to command-line UX belong in `mosaic-tool`.
+Its vendored engine snapshot is tracked in that repository's `vendor/README.md`.
+
 ## Build and test
 
 ```bash
-cargo build --release
-cargo test --release
-cargo clippy --release --all-targets -- -D warnings
+cargo build --release --features reference-cli
+cargo test --release --all-features
+cargo clippy --release --all-features --all-targets -- -D warnings
 cargo fmt --check
 ```
 
-CI runs these four on Linux and macOS for every push to `main` and every
+CI runs these checks, plus library-only compilation and package verification, on Linux and macOS for every push to `main` and every
 pull request (`.github/workflows/ci.yml`).
 
 `apply_tests.rs` grows a file from nothing with random diffs and compares it
@@ -24,7 +29,9 @@ inside each of its writes and run again.
 `fuzz/` holds cargo-fuzz targets for each decoder: blocks, tree nodes,
 envelopes, superblocks, free space, osmChange, PBF, and whole files.
 `scripts/fuzz.sh 900` runs each for 15 minutes. Inputs that made a target
-fail are kept in `fuzz/regressions`, and each fix has a test. `cargo test`
+fail are kept in `fuzz/regressions`, and each fix has a test.
+`tests/regressions` links to that directory so Cargo includes the regression
+inputs in the published package (Cargo excludes the nested `fuzz` workspace). `cargo test`
 replays them as well (`golden_tests::fuzz_regressions`), in a child process
 that skips checksums, as the fuzz build does (`MOSAIC_TEST_NO_SUMS`, read in
 test builds only).
@@ -107,6 +114,36 @@ scripts/phase-test.sh OLD_MOSAIC NEW_MOSAIC us.osm.pbf us.poly HOURLY_DIFF_DIR W
 ```
 
 It must end with `phase-test: PASSED`.
+
+## Library release (prepared, not published)
+
+The crates.io package name is `mosaic-osm`; `mosaic` is already owned by an
+unrelated project. The library's Rust import name remains `mosaic`. The first
+library version is 0.1.0, independent of the existing reference binary's `v0.1.0`
+tag. A library release uses `mosaic-osm-v0.1.0` so it does not trigger the binary
+release workflow.
+
+Publication has not been performed. When publication is authorized:
+
+1. Review and commit the release changes. The package should come from a clean
+   worktree; do not use `--allow-dirty` for the real upload. Move its changelog
+   notes into the release entry, and ensure the package version is unused.
+2. Run the normal checks above, then `cargo publish --dry-run --locked`.
+   `cargo package --list` shows the upload contents: sources, format spec,
+   golden fixtures and fuzz regressions, with no generated lock files or tools.
+3. Sign in to crates.io, verify the account email, create a publishing token and
+   run `cargo login` locally. Keep the token out of source files and command-line
+   arguments.
+4. Create the release tag (`git tag mosaic-osm-v0.1.0`) on the tested commit,
+   then run `cargo publish --locked`. Push the release commit and library tag
+   when ready. Verify the crate page and a fresh registry-based consumer build.
+5. After the version is available, switch `mosaic-tool` from its vendored snapshot
+   to `mosaic = { package = "mosaic-osm", version = "0.1" }`, regenerate its
+   lockfile, and run its CLI test suite before removing the vendored source.
+
+To verify an uncommitted preparation locally without uploading, run
+`cargo publish --dry-run --allow-dirty --locked`. This checks registry metadata,
+packages the sources and compiles the extracted package, but skips the upload.
 
 ## Releases
 

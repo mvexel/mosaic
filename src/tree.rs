@@ -525,6 +525,10 @@ impl<V: Value> Tree<V> {
         self.len
     }
 
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
     pub fn is_dirty(&self) -> bool {
         !self.overlay.is_empty()
     }
