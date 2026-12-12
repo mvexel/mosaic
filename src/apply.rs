@@ -161,6 +161,11 @@ pub struct Applier<'a> {
     /// Tiles that get their first block in this commit.
     pending: HashSet<Tile>,
     pub stats: ApplyStats,
+    /// The replication state the next diff brings the file to. Its
+    /// sequence number and timestamp are committed with the diff. Without
+    /// one the sequence number becomes unknown (0), and the timestamp that
+    /// of the newest change.
+    pub state: Option<crate::replication::State>,
 }
 
 impl<'a> Applier<'a> {
@@ -179,6 +184,7 @@ impl<'a> Applier<'a> {
             own_rels: HashSet::new(),
             pending: HashSet::new(),
             stats: ApplyStats::default(),
+            state: None,
         })
     }
 
@@ -190,7 +196,9 @@ impl<'a> Applier<'a> {
         }
         let mut t = home;
         loop {
-            if (!self.pending.is_empty() && self.pending.contains(&t)) || self.store.dir.is_root(t)? {
+            if (!self.pending.is_empty() && self.pending.contains(&t))
+                || self.store.dir.is_root(t)?
+            {
                 return Ok(t);
             }
             match t.parent() {
@@ -1002,8 +1010,17 @@ impl<'a> Applier<'a> {
         let t3 = Instant::now();
         self.flush()?;
         let t4 = Instant::now();
-        if let Some(ts) = latest.iter().map(|c| c.ts as i64).max() {
-            self.store.sb.repl_ts = self.store.sb.repl_ts.max(ts);
+        match self.state.take() {
+            Some(st) => {
+                self.store.sb.repl_seq = st.seq;
+                self.store.sb.repl_ts = st.ts;
+            }
+            None => {
+                self.store.sb.repl_seq = 0;
+                if let Some(ts) = latest.iter().map(|c| c.ts as i64).max() {
+                    self.store.sb.repl_ts = self.store.sb.repl_ts.max(ts);
+                }
+            }
         }
         self.store.commit()?;
         let t5 = Instant::now();

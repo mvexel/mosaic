@@ -1,5 +1,6 @@
-//! Mosaic: prototype of a spatially indexed, diff-updatable OSM file format
-//! with inline geometry. See README.md and docs/ next to this crate.
+//! Mosaic: a file format for OpenStreetMap data that is stored by place,
+//! carries geometry inline and is updated in place. See README.md and
+//! docs/ next to this crate.
 
 // Tuples of columns and long argument lists are how the batches are passed
 // around here.
@@ -17,17 +18,18 @@ mod export_tests;
 mod extract;
 #[cfg(test)]
 mod extract_tests;
+#[cfg(test)]
+mod golden_tests;
 mod lock;
 #[cfg(test)]
 mod lock_tests;
-#[cfg(test)]
-mod golden_tests;
 mod nodeidx;
 mod osc;
 mod pbf;
 mod pbfwrite;
 mod polygon;
 mod regional;
+mod replication;
 mod rings;
 mod scan;
 mod sim;
@@ -45,8 +47,18 @@ use clap::{Parser, Subcommand};
 use std::path::PathBuf;
 use std::time::Instant;
 
+/// The tool's version and the file format version it reads and writes.
+/// They are numbered apart: the format is specified in docs/format.md.
+const VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), " (format 1.0)");
+
 #[derive(Parser)]
-#[command(name = "mosaic", about = "Prototype OSM tile store")]
+#[command(
+    name = "mosaic",
+    version = VERSION,
+    about = "OpenStreetMap data stored by place, with inline geometry, kept current in place",
+    long_about = "OpenStreetMap data stored by place, with inline geometry, kept current in place.\n\nBuild a file from a PBF, keep it current with `update` or `apply`, and \
+write areas or the whole of it back to PBF with `extract` and `export`."
+)]
 struct Cli {
     /// Worker threads (default: all cores).
     #[arg(long, global = true)]
@@ -57,9 +69,11 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
-    /// Convert a PBF sorted by type and ID, as planet files and osmium
-    /// output are. Input out of order, with an element twice, or with IDs
-    /// that cannot be stored is refused, and so is damaged input. An
+    /// Convert a PBF to a Mosaic file.
+    ///
+    /// The PBF must be sorted by type and ID, as planet files, Geofabrik
+    /// extracts and osmium output are. Input out of order, with an element
+    /// twice, with IDs that cannot be stored, or damaged, is refused. An
     /// existing output is replaced only if it is a Mosaic file, or what an
     /// interrupted build left, that no one reads or writes.
     Build {
@@ -71,44 +85,65 @@ enum Cmd {
         /// above this zoom.
         #[arg(long, default_value_t = 11)]
         part_zoom: u8,
+        /// Upper bound of the weight of one block, the sum of the estimated
+        /// stored sizes of its elements (format.md, section 2).
         #[arg(long, default_value_t = 65536)]
         block_weight: u32,
+        /// zstd level of the blocks.
         #[arg(long, default_value_t = 3)]
         level: i32,
-        #[arg(long, default_value_t = 4)]
+        /// Size of one batch of scratch data, in MiB.
+        #[arg(long, default_value_t = 4, hide = true)]
         spill_mib: usize,
         /// Memory for the partition buffers of all threads together, in MiB.
         #[arg(long, default_value_t = 512)]
         buffer_mib: usize,
-        #[arg(long)]
-        tmp: Option<PathBuf>,
-        #[arg(long)]
-        no_sync: bool,
-    },
-    /// Decode every block and count (read benchmark).
-    Scan {
-        file: PathBuf,
-        /// all | geometry (tagged nodes, ways and relations with tags and coordinates, no IDs of way nodes, no metadata)
-        #[arg(long, default_value = "all")]
-        what: String,
-    },
-    /// The same count from a PBF through the osmpbf crate.
-    ScanPbf { file: PathBuf },
-    /// Build the rings of every multipolygon and boundary relation from the
-    /// relation records alone and count them.
-    Rings { file: PathBuf },
-    /// Write every element to a PBF sorted by type and ID.
-    Export {
-        file: PathBuf,
-        /// The PBF to write; `-` for standard output.
-        output: PathBuf,
         /// Directory for scratch files (default: that of the output).
         #[arg(long)]
         tmp: Option<PathBuf>,
-        /// Compression of the PBF blocks: `zlib` (level 6), `zlib:0` to
-        /// `zlib:9`, or `none`.
-        #[arg(long, default_value = "zlib")]
-        compression: String,
+        /// Do not wait for the data to reach the disk (for benchmarks).
+        #[arg(long, hide = true)]
+        no_sync: bool,
+    },
+    /// Fetch the diffs a file lacks from its replication source and apply
+    /// them.
+    ///
+    /// The source is the replication base URL of the file, which a build
+    /// takes from the PBF header (planet files and Geofabrik extracts carry
+    /// one), or --url. Each diff is one commit that records its sequence
+    /// number, so an interrupted update continues where it stopped. Stops
+    /// when the file is up to date.
+    Update {
+        file: PathBuf,
+        /// Replication base URL, e.g.
+        /// https://planet.openstreetmap.org/replication/minute or
+        /// https://download.geofabrik.de/europe/monaco-updates. Stored in
+        /// the file for later updates. A local directory laid out the
+        /// same way works too.
+        #[arg(long)]
+        url: Option<String>,
+        /// Apply at most this many diffs.
+        #[arg(long)]
+        max_diffs: Option<u64>,
+        /// Do not wait for the data to reach the disk (for benchmarks).
+        #[arg(long, hide = true)]
+        no_sync: bool,
+    },
+    /// Apply osmChange files in place, one commit per file.
+    Apply {
+        file: PathBuf,
+        diffs: Vec<PathBuf>,
+        /// The replication state file (state.txt) of the diff, when one
+        /// diff is given: its sequence number and timestamp are recorded
+        /// in the file. Without it the sequence number becomes unknown.
+        #[arg(long)]
+        state: Option<PathBuf>,
+        /// Append one line of statistics per diff to this file.
+        #[arg(long)]
+        stats: Option<PathBuf>,
+        /// Do not wait for the data to reach the disk (for benchmarks).
+        #[arg(long, hide = true)]
+        no_sync: bool,
     },
     /// Extract a box or a polygon to a PBF, by one of osmium's strategies.
     Extract {
@@ -137,19 +172,50 @@ enum Cmd {
         #[arg(long)]
         tmp: Option<PathBuf>,
     },
-    /// Apply osmChange files in place, one commit per file.
-    Apply {
+    /// Write every element to a PBF sorted by type and ID.
+    Export {
         file: PathBuf,
-        diffs: Vec<PathBuf>,
-        /// Append one line of statistics per diff to this file.
+        /// The PBF to write; `-` for standard output.
+        output: PathBuf,
+        /// Directory for scratch files (default: that of the output).
         #[arg(long)]
-        stats: Option<PathBuf>,
-        #[arg(long)]
-        no_sync: bool,
+        tmp: Option<PathBuf>,
+        /// Compression of the PBF blocks: `zlib` (level 6), `zlib:0` to
+        /// `zlib:9`, or `none`.
+        #[arg(long, default_value = "zlib")]
+        compression: String,
     },
-    /// Cut planet diffs down to a region, for testing on a regional file:
-    /// for each diff, write the regional diff, then apply it to the file.
+    /// Check a file against itself.
+    ///
+    /// Compares inline geometry with the node records and checks the ID
+    /// maps, the reference tree, block placement and free space. Reads
+    /// every extent.
+    Verify {
+        file: PathBuf,
+        /// Heap memory to use, in MiB, roughly: the comparisons between
+        /// elements run over as many ranges of IDs as fit. The keys of all
+        /// relation members stay in memory throughout (about 1.3 GiB for
+        /// the United States), so less than that is not kept. The file is
+        /// read through a mapping, whose pages count in RSS as page cache.
+        #[arg(long, default_value_t = verify::DEFAULT_BUDGET >> 20)]
+        memory: u64,
+    },
+    /// Show where the bytes of a file are: blocks by zoom, indexes, free
+    /// space.
+    Stats { file: PathBuf },
+    /// Compare a Mosaic file with a PBF element by element.
+    Check {
+        file: PathBuf,
+        pbf: PathBuf,
+        /// On a mismatch, list this many differing elements.
+        #[arg(long, default_value_t = 20)]
+        show: usize,
+    },
+    /// Cut planet diffs down to a region and apply them (for testing).
+    ///
+    /// For each diff, write the regional diff, then apply it to the file.
     /// The regional diffs can then be given to another tool.
+    #[command(hide = true)]
     RegionalApply {
         file: PathBuf,
         diffs: Vec<PathBuf>,
@@ -170,30 +236,34 @@ enum Cmd {
         #[arg(long)]
         filter_only: bool,
     },
-    /// Check a file against itself: inline geometry, ID maps, the reference
-    /// tree, placement, free space. Reads every extent.
-    Verify {
+    /// Decode every block and count (read benchmark).
+    #[command(hide = true)]
+    Scan {
         file: PathBuf,
-        /// Heap memory to use, in MiB, roughly: the comparisons between
-        /// elements run over as many ranges of IDs as fit. The keys of all
-        /// relation members stay in memory throughout (about 1.3 GiB for
-        /// the United States), so less than that is not kept. The file is
-        /// read through a mapping, whose pages count in RSS as page cache.
-        #[arg(long, default_value_t = verify::DEFAULT_BUDGET >> 20)]
-        memory: u64,
+        /// all | geometry (tagged nodes, ways and relations with tags and coordinates, no IDs of way nodes, no metadata)
+        #[arg(long, default_value = "all")]
+        what: String,
     },
+    /// The same count from a PBF through the osmpbf crate.
+    #[command(hide = true)]
+    ScanPbf { file: PathBuf },
+    /// Build the rings of every multipolygon and boundary relation from the
+    /// relation records alone and count them.
+    #[command(hide = true)]
+    Rings { file: PathBuf },
     /// Print the element digest of a file.
+    #[command(hide = true)]
     Digest { file: PathBuf },
-    /// Where the bytes of a file are: blocks by zoom, indexes, free space.
-    Stats { file: PathBuf },
     /// Count the vertices the relations of a PBF would carry, without
     /// converting it.
+    #[command(hide = true)]
     SimRelations {
         input: PathBuf,
         #[arg(long, default_value_t = 65536)]
         block_weight: u64,
     },
     /// Measure the node ID map a PBF would get, without converting it.
+    #[command(hide = true)]
     SimIdmap {
         input: PathBuf,
         /// A subtree of the tile tree is one block up to this many nodes.
@@ -201,17 +271,10 @@ enum Cmd {
         nodes_per_block: u64,
     },
     /// Compare two PBF files element by element.
+    #[command(hide = true)]
     PbfDiff {
         a: PathBuf,
         b: PathBuf,
-        #[arg(long, default_value_t = 20)]
-        show: usize,
-    },
-    /// Compare a Mosaic file with a PBF element by element.
-    Check {
-        file: PathBuf,
-        pbf: PathBuf,
-        /// On a mismatch, list this many differing elements.
         #[arg(long, default_value_t = 20)]
         show: usize,
     },
@@ -271,6 +334,7 @@ fn run_apply(
     diffs: &[PathBuf],
     stats: Option<&std::path::Path>,
     regional: Option<(regional::Region, PathBuf, bool)>,
+    state: Option<replication::State>,
 ) -> Result<()> {
     use std::io::Write;
     let mut stats_out = match stats {
@@ -335,6 +399,7 @@ fn run_apply(
         };
         let writes0 = store.write_calls();
         let mut ap = apply::Applier::new(store)?;
+        ap.state = state;
         ap.apply(&changes)?;
         let st = ap.stats.clone();
         drop(ap);
@@ -499,8 +564,7 @@ fn main() -> Result<()> {
             let anon = util::AnonPeak::start();
             let store = store::Store::open(&file, false)?;
             let header = pbfwrite::PbfHeader::of(&store.sb);
-            let sink =
-                pbfwrite::PbfSink::new(&tmp_dir(tmp, &output), header)?.compression(zlib);
+            let sink = pbfwrite::PbfSink::new(&tmp_dir(tmp, &output), header)?.compression(zlib);
             extract::export(&store, &sink)?;
             store.finish_read()?;
             drop(store);
@@ -555,6 +619,7 @@ fn main() -> Result<()> {
                 (None, None) => bail!("give --bbox or --polygon"),
             };
             let strategy = extract::Strategy::parse(&strategy, &options)?;
+            pbfwrite::check_output(&file, &output)?;
             let cpu0 = util::cpu_seconds();
             let t0 = Instant::now();
             let mut store = store::Store::open(&file, false)?;
@@ -588,15 +653,47 @@ fn main() -> Result<()> {
                 strategy.name()
             );
         }
-        Cmd::Apply {
+        Cmd::Update {
             file,
-            diffs,
-            stats,
+            url,
+            max_diffs,
             no_sync,
         } => {
             let mut store = store::Store::open(&file, true)?;
             store.sync = !no_sync;
-            run_apply(&mut store, &diffs, stats.as_deref(), None)?;
+            replication::update(&mut store, &replication::UpdateOpts { url, max_diffs })?;
+        }
+        Cmd::Apply {
+            file,
+            diffs,
+            state,
+            stats,
+            no_sync,
+        } => {
+            let state = match state {
+                None => None,
+                Some(_) if diffs.len() != 1 => bail!("--state goes with one diff"),
+                Some(p) => {
+                    let text = std::fs::read_to_string(&p)
+                        .with_context(|| format!("read {}", p.display()))?;
+                    Some(
+                        replication::State::parse(&text)
+                            .with_context(|| format!("{}", p.display()))?,
+                    )
+                }
+            };
+            let mut store = store::Store::open(&file, true)?;
+            store.sync = !no_sync;
+            if let Some(st) = state {
+                if store.sb.repl_seq != 0 && st.seq <= store.sb.repl_seq {
+                    bail!(
+                        "the file is at sequence {} already; this diff is {}",
+                        store.sb.repl_seq,
+                        st.seq
+                    );
+                }
+            }
+            run_apply(&mut store, &diffs, stats.as_deref(), None, state)?;
         }
         Cmd::RegionalApply {
             file,
@@ -621,6 +718,7 @@ fn main() -> Result<()> {
                 &diffs,
                 stats.as_deref(),
                 Some((region, out_dir, filter_only)),
+                None,
             )?;
         }
         Cmd::Verify { file, memory } => {
@@ -838,4 +936,15 @@ fn stats(store: &store::Store) -> Result<()> {
         None => println!("readers: none"),
     }
     store.finish_read()
+}
+
+#[cfg(test)]
+mod version_tests {
+    /// The format version in `--version` is written out for `concat!`;
+    /// it must follow the superblock's.
+    #[test]
+    fn version_names_the_format() {
+        let fmt = format!("(format {}.{})", crate::store::MAJOR, crate::store::MINOR);
+        assert!(super::VERSION.ends_with(&fmt), "{}", super::VERSION);
+    }
 }

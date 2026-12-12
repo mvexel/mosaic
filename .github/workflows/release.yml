@@ -1,0 +1,115 @@
+name: Release
+
+# A tag v* builds the binaries and makes a draft release with them and the
+# tag's section of CHANGELOG.md; publish the draft by hand. A pull request
+# that changes this file builds the binaries without releasing them.
+on:
+  push:
+    tags: ['v*']
+  pull_request:
+    paths: ['.github/workflows/release.yml']
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: build (${{ matrix.target }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-22.04
+          - target: aarch64-unknown-linux-gnu
+            os: ubuntu-22.04
+            cross: true
+          - target: aarch64-apple-darwin
+            os: macos-latest
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+      - name: install cross
+        if: matrix.cross
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cross
+      - name: build
+        shell: bash
+        run: |
+          if [ "${{ matrix.cross }}" = "true" ]; then
+            cross build --release --locked --target ${{ matrix.target }}
+          else
+            cargo build --release --locked --target ${{ matrix.target }}
+          fi
+      - name: smoke test
+        if: ${{ !matrix.cross }}
+        run: target/${{ matrix.target }}/release/mosaic --version
+      - name: package
+        shell: bash
+        run: |
+          version=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
+          name=mosaic-$version-${{ matrix.target }}
+          mkdir -p dist/$name
+          cp target/${{ matrix.target }}/release/mosaic README.md LICENSE CHANGELOG.md docs/format.md dist/$name/
+          tar -C dist -czf dist/$name.tar.gz $name
+          (cd dist && shasum -a 256 $name.tar.gz > $name.tar.gz.sha256)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.target }}
+          path: dist/*.tar.gz*
+
+  # Runs when some builds failed too, so a target whose runner is not
+  # available (macOS runners can queue past their limit) does not hold back
+  # the others: the draft lists what is missing, and re-running the failed
+  # build adds its archive to the same draft.
+  release:
+    if: ${{ !cancelled() && startsWith(github.ref, 'refs/tags/v') }}
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: check the tag against Cargo.toml
+        run: |
+          version=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
+          test "v$version" = "${GITHUB_REF_NAME}" || {
+            echo "tag ${GITHUB_REF_NAME} but Cargo.toml has $version"; exit 1; }
+      - name: release notes from CHANGELOG.md
+        run: |
+          v=${GITHUB_REF_NAME#v}
+          awk -v v="$v" '
+            /^## / { if (on) exit; if (index($0, "[" v "]") || index($0, " " v)) { on = 1; next } }
+            on { print }' CHANGELOG.md > notes.md
+          test -s notes.md || { echo "no section for $v in CHANGELOG.md"; exit 1; }
+          cat notes.md
+      - name: draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          ls dist
+          test -n "$(ls dist/*.tar.gz 2>/dev/null)" || { echo "no archives"; exit 1; }
+          if gh release view "${GITHUB_REF_NAME}" > /dev/null 2>&1; then
+            gh release upload "${GITHUB_REF_NAME}" dist/* --clobber
+          else
+            gh release create "${GITHUB_REF_NAME}" dist/* \
+              --draft --verify-tag \
+              --title "Mosaic ${GITHUB_REF_NAME#v}" \
+              --notes-file notes.md
+          fi
+          for t in x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu aarch64-apple-darwin; do
+            ls dist/*-$t.tar.gz > /dev/null 2>&1 ||
+              echo "::warning::no archive for $t: re-run its failed build job to add it to the draft"
+          done

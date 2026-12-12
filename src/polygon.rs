@@ -1314,7 +1314,7 @@ mod tests {
     #[test]
     fn readers_accept_what_osmium_accepts() {
         let rings = "[[[0,0],[1,0],[1,1],[0,1],[0,0]]]";
-        let dir = std::env::temp_dir().join(format!("mosaic-polygon-{}", std::process::id()));
+        let dir = crate::util::TestDir::new(format!("mosaic-polygon-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let bom = format!("\u{feff}{{\"type\":\"Polygon\",\"coordinates\":{rings}}}");
         for name in ["a.geojson", "a.json", "a"] {

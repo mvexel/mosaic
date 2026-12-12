@@ -85,8 +85,18 @@ impl Allocator {
         // Space freed twice: only a damaged snapshot or journal says so.
         // Inserting it would let two extents share space, so it is noted
         // and the loader refuses the state.
-        let before = self.free.range(..off).next_back().is_some_and(|(&po, &pl)| po + pl > off);
-        if before || self.free.range(off..off.saturating_add(len)).next().is_some() {
+        let before = self
+            .free
+            .range(..off)
+            .next_back()
+            .is_some_and(|(&po, &pl)| po + pl > off);
+        if before
+            || self
+                .free
+                .range(off..off.saturating_add(len))
+                .next()
+                .is_some()
+        {
             self.overlap = true;
             return;
         }
@@ -167,7 +177,10 @@ impl Allocator {
     /// Release an extent: deferred until `retire` passes this commit.
     pub fn release(&mut self, off: u64, units: u64) {
         if units > 0 {
-            self.deferred.entry(self.gen).or_default().push((off, units));
+            self.deferred
+                .entry(self.gen)
+                .or_default()
+                .push((off, units));
             self.frees.push((off, units));
         }
     }
@@ -195,11 +208,17 @@ impl Allocator {
 
     /// Free space, deferred extents included.
     pub fn free_units(&self) -> u64 {
-        self.free.values().fold(0u64, |a, &l| a.saturating_add(l)).saturating_add(self.deferred_units())
+        self.free
+            .values()
+            .fold(0u64, |a, &l| a.saturating_add(l))
+            .saturating_add(self.deferred_units())
     }
 
     pub fn deferred_units(&self) -> u64 {
-        self.deferred.values().flatten().fold(0u64, |a, d| a.saturating_add(d.1))
+        self.deferred
+            .values()
+            .flatten()
+            .fold(0u64, |a, d| a.saturating_add(d.1))
     }
 
     pub fn free_extents(&self) -> usize {
@@ -239,19 +258,32 @@ impl Allocator {
         let mut a = Allocator::new(rd.get_u(), 0);
         a.retired_below = rd.get_u();
         for (o, l) in get_list(&mut rd)? {
-            ensure!(o + l <= a.end_units, "free-space snapshot: extent past the end");
+            ensure!(
+                o + l <= a.end_units,
+                "free-space snapshot: extent past the end"
+            );
             a.insert_free(o, l);
         }
         let n = rd.get_u();
-        ensure!(n <= rd.remaining() as u64, "free-space snapshot: bad encoding");
+        ensure!(
+            n <= rd.remaining() as u64,
+            "free-space snapshot: bad encoding"
+        );
         for _ in 0..n {
             let g = rd.get_u();
             let v = get_list(&mut rd)?;
-            ensure!(v.iter().all(|&(o, l)| o + l <= a.end_units), "free-space snapshot: extent past the end");
+            ensure!(
+                v.iter().all(|&(o, l)| o + l <= a.end_units),
+                "free-space snapshot: extent past the end"
+            );
             a.deferred.entry(g).or_default().extend(v);
         }
-        ensure!(!rd.err && rd.pos() == b.len(), "free-space snapshot: bad encoding");
-        a.check().map_err(|e| anyhow::anyhow!("free-space snapshot: {e}"))?;
+        ensure!(
+            !rd.err && rd.pos() == b.len(),
+            "free-space snapshot: bad encoding"
+        );
+        a.check()
+            .map_err(|e| anyhow::anyhow!("free-space snapshot: {e}"))?;
         Ok(a)
     }
 
@@ -288,7 +320,10 @@ impl Allocator {
         let below = rd.get_u();
         let allocs = get_list(&mut rd)?;
         let frees = get_list(&mut rd)?;
-        ensure!(!rd.err && rd.pos() == b.len(), "free-space journal: bad record");
+        ensure!(
+            !rd.err && rd.pos() == b.len(),
+            "free-space journal: bad record"
+        );
         ensure!(
             gen >= self.gen && below <= gen && gen < u64::MAX,
             "free-space journal: records out of order"
@@ -299,8 +334,15 @@ impl Allocator {
             self.take_range(o, l)?;
         }
         for (o, l) in frees {
-            ensure!(o + l <= self.end_units, "free-space journal: release past the end");
-            let free_before = self.free.range(..o).next_back().is_some_and(|(&fo, &fl)| fo + fl > o);
+            ensure!(
+                o + l <= self.end_units,
+                "free-space journal: release past the end"
+            );
+            let free_before = self
+                .free
+                .range(..o)
+                .next_back()
+                .is_some_and(|(&fo, &fl)| fo + fl > o);
             ensure!(
                 !free_before && self.free.range(o..o + l).next().is_none(),
                 "free-space journal: release of space that is free"
@@ -359,13 +401,22 @@ fn put_list(b: &mut Vec<u8>, mut v: Vec<(u64, u64)>) {
 
 fn get_list(rd: &mut Rd) -> Result<Vec<(u64, u64)>> {
     let n = rd.get_u();
-    ensure!(!rd.err && n <= rd.remaining() as u64, "free space: bad list");
+    ensure!(
+        !rd.err && n <= rd.remaining() as u64,
+        "free space: bad list"
+    );
     let mut v = Vec::with_capacity(n as usize);
     let mut p = 0u64;
     for _ in 0..n {
-        p = p.checked_add(rd.get_u()).filter(|_| !rd.err).ok_or_else(|| anyhow::anyhow!("free space: bad list"))?;
+        p = p
+            .checked_add(rd.get_u())
+            .filter(|_| !rd.err)
+            .ok_or_else(|| anyhow::anyhow!("free space: bad list"))?;
         let l = rd.get_u();
-        ensure!(!rd.err && l > 0 && p.checked_add(l).is_some(), "free space: bad list");
+        ensure!(
+            !rd.err && l > 0 && p.checked_add(l).is_some(),
+            "free space: bad list"
+        );
         v.push((p, l));
     }
     Ok(v)
@@ -386,11 +437,20 @@ pub fn segment_header(prev_off: u64, prev_len: u32, prev_used: u32) -> [u8; SEGM
 
 /// The previous segment a segment names: (offset, length, committed bytes).
 pub fn parse_segment_header(b: &[u8]) -> Result<(u64, u32, u32)> {
-    ensure!(b.len() >= SEGMENT_HEADER, "free-space journal: segment truncated");
-    ensure!(b[0] == K_SEGMENT, "free-space journal: not a journal segment");
+    ensure!(
+        b.len() >= SEGMENT_HEADER,
+        "free-space journal: segment truncated"
+    );
+    ensure!(
+        b[0] == K_SEGMENT,
+        "free-space journal: not a journal segment"
+    );
     let s = u64::from_le_bytes(b[24..32].try_into()?);
     // The fuzz targets cannot forge checksums; they test what lies behind.
-    ensure!(crate::util::skip_sums() || s == xxh3_64(&b[..24]), "free-space journal: segment header checksum mismatch");
+    ensure!(
+        crate::util::skip_sums() || s == xxh3_64(&b[..24]),
+        "free-space journal: segment header checksum mismatch"
+    );
     Ok((
         u64::from_le_bytes(b[8..16].try_into()?),
         u32::from_le_bytes(b[16..20].try_into()?),
@@ -418,7 +478,10 @@ pub fn records(b: &[u8]) -> Result<Vec<&[u8]>> {
         let end = at + 4 + n;
         ensure!(end + 8 <= b.len(), "free-space journal: record truncated");
         let s = u64::from_le_bytes(b[end..end + 8].try_into()?);
-        ensure!(crate::util::skip_sums() || s == xxh3_64(&b[at..end]), "free-space journal: record checksum mismatch");
+        ensure!(
+            crate::util::skip_sums() || s == xxh3_64(&b[at..end]),
+            "free-space journal: record checksum mismatch"
+        );
         v.push(&b[at + 4..end]);
         at = end + 8;
     }
@@ -661,7 +724,9 @@ mod tests {
             (vec![(10, 5)], vec![(14, 3)]),
             (vec![], vec![(30, 5), (31, 1)]),
         ] {
-            let err = Allocator::load_snapshot(&snap(&free, &deferred)).unwrap_err().to_string();
+            let err = Allocator::load_snapshot(&snap(&free, &deferred))
+                .unwrap_err()
+                .to_string();
             assert!(err.contains("overlap"), "{free:?} {deferred:?}: {err}");
         }
         // A record that releases space that is free.

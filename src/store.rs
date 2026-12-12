@@ -9,8 +9,8 @@
 //! reusable only once that commit is durable.
 
 use crate::envelope::{self, K_DIR_NODE, K_FREE, K_IDMAP_NODE, K_REFS_NODE};
-use crate::tile::{BBox, Tile};
 use crate::space::{self, Allocator};
+use crate::tile::{BBox, Tile};
 use crate::tree::{NodeWriter, Tree};
 use crate::varint::{put_i, put_u, Rd};
 use anyhow::{bail, ensure, Context, Result};
@@ -165,7 +165,10 @@ impl Super {
         put(&mut b, sb::REPL_SEQ, &self.repl_seq.to_le_bytes());
         put(&mut b, sb::REPL_TS, &self.repl_ts.to_le_bytes());
         let bb = self.bbox;
-        for (i, v) in [bb.min_lon, bb.min_lat, bb.max_lon, bb.max_lat].iter().enumerate() {
+        for (i, v) in [bb.min_lon, bb.min_lat, bb.max_lon, bb.max_lat]
+            .iter()
+            .enumerate()
+        {
             put(&mut b, sb::BBOX + 4 * i, &v.to_le_bytes());
         }
         for (i, c) in self.counts.iter().enumerate() {
@@ -251,7 +254,11 @@ impl Super {
                 max_lon: i32_at(sb::BBOX + 8),
                 max_lat: i32_at(sb::BBOX + 12),
             },
-            counts: [u64_at(sb::COUNTS), u64_at(sb::COUNTS + 8), u64_at(sb::COUNTS + 16)],
+            counts: [
+                u64_at(sb::COUNTS),
+                u64_at(sb::COUNTS + 8),
+                u64_at(sb::COUNTS + 16),
+            ],
             target_weight: u32_at(sb::WEIGHT),
             refs_zmax: b[sb::REFS_ZMAX],
             roots,
@@ -342,7 +349,11 @@ impl Source {
         if e.len > 1 << 20 {
             let len = self.file.metadata().context("stat")?.len();
             if e.off.checked_add(e.len as u64).is_none_or(|x| x > len) {
-                bail!("extent of {} bytes at {} is past the end of the file ({len} bytes)", e.len, e.off);
+                bail!(
+                    "extent of {} bytes at {} is past the end of the file ({len} bytes)",
+                    e.len,
+                    e.off
+                );
             }
         }
         let mut buf = vec![0u8; e.len as usize];
@@ -438,7 +449,8 @@ impl<'a> TreeWriter<'a> {
         if !self.buf.is_empty() {
             pwrite(self.src, self.writes, self.crash_at, &self.buf, off * UNIT)?;
         }
-        self.alloc.close_region(off, units, self.buf.len() as u64 / UNIT);
+        self.alloc
+            .close_region(off, units, self.buf.len() as u64 / UNIT);
         self.buf.clear();
         self.region = (0, 0);
         Ok(())
@@ -455,7 +467,8 @@ impl NodeWriter for TreeWriter<'_> {
         }
         let off = self.region.0 * UNIT + self.buf.len() as u64;
         self.buf.extend_from_slice(bytes);
-        self.buf.resize(self.buf.len().div_ceil(UNIT as usize) * UNIT as usize, 0);
+        self.buf
+            .resize(self.buf.len().div_ceil(UNIT as usize) * UNIT as usize, 0);
         self.written[self.kind] += bytes.len() as u64;
         Ok(Extent {
             off,
@@ -1039,8 +1052,9 @@ struct Pending {
 impl Pending {
     /// Move the file into place, and make the rename durable.
     fn persist(mut self, sync: bool) -> Result<()> {
-        std::fs::rename(&self.tmp, &self.target)
-            .with_context(|| format!("rename {} to {}", self.tmp.display(), self.target.display()))?;
+        std::fs::rename(&self.tmp, &self.target).with_context(|| {
+            format!("rename {} to {}", self.tmp.display(), self.target.display())
+        })?;
         self.tmp.clear();
         if sync {
             let dir = match self.target.parent() {
@@ -1070,10 +1084,19 @@ impl Drop for Pending {
 /// the target itself is truncated, as before.
 fn create_file(path: &Path) -> Result<(File, Option<Pending>)> {
     let target = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    let mut name = target.file_name().map(|n| n.to_os_string()).unwrap_or_default();
+    let mut name = target
+        .file_name()
+        .map(|n| n.to_os_string())
+        .unwrap_or_default();
     name.push(format!(".{}.tmp", std::process::id()));
     let tmp = target.with_file_name(name);
-    let open_tmp = || OpenOptions::new().read(true).write(true).create_new(true).open(&tmp);
+    let open_tmp = || {
+        OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+    };
     let r = match open_tmp() {
         // Left by a process of the same ID that was killed.
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
@@ -1090,7 +1113,12 @@ fn create_file(path: &Path) -> Result<(File, Option<Pending>)> {
             }
             Ok((f, Some(pending)))
         }
-        Err(e) if matches!(e.raw_os_error(), Some(libc::EACCES | libc::EPERM | libc::EROFS)) => {
+        Err(e)
+            if matches!(
+                e.raw_os_error(),
+                Some(libc::EACCES | libc::EPERM | libc::EROFS)
+            ) =>
+        {
             let f = OpenOptions::new()
                 .read(true)
                 .write(true)
@@ -1118,9 +1146,13 @@ impl Store {
         let w = crate::lock::Writer::acquire(path, old.as_ref().unwrap_or(&file))?;
         drop(old);
         if let Some(g) = w.oldest_reader()? {
-            bail!("{} is being read (generation {g}); not replacing it", path.display());
+            bail!(
+                "{} is being read (generation {g}); not replacing it",
+                path.display()
+            );
         }
-        file.set_len(0).with_context(|| format!("truncate {}", path.display()))?;
+        file.set_len(0)
+            .with_context(|| format!("truncate {}", path.display()))?;
         let alloc = Allocator::new(DATA_START / UNIT, 1);
         let src = Arc::new(Source::new(file, false)?);
         Ok(Store {
@@ -1185,7 +1217,12 @@ impl Store {
                 ),
             }
         }
-        best.with_context(|| format!("{}: not a Mosaic file, or no valid superblock", path.display()))
+        best.with_context(|| {
+            format!(
+                "{}: not a Mosaic file, or no valid superblock",
+                path.display()
+            )
+        })
     }
 
     pub fn open(path: &Path, writable: bool) -> Result<Store> {
@@ -1270,7 +1307,9 @@ impl Store {
         if snap.is_null() {
             bail!("no free-space snapshot");
         }
-        let raw = self.read_table(snap, K_FREE).context("free-space snapshot")?;
+        let raw = self
+            .read_table(snap, K_FREE)
+            .context("free-space snapshot")?;
         self.snapshot_len = raw.len() as u64;
         let mut a = Allocator::load_snapshot(&raw)?;
         let mut segs: Vec<(Extent, u32, Vec<u8>)> = Vec::new();
@@ -1284,13 +1323,18 @@ impl Store {
             total = total.saturating_add(e.len as u64);
             if used > e.len
                 || e.off < DATA_START
-                || e.off.checked_add(e.len as u64).is_none_or(|x| x > self.sb.file_end)
+                || e.off
+                    .checked_add(e.len as u64)
+                    .is_none_or(|x| x > self.sb.file_end)
                 || total > self.sb.file_end
                 || !seen.insert(e.off)
             {
                 bail!("free-space journal: bad segment pointer");
             }
-            let b = self.read_ext(Extent { off: e.off, len: used })?;
+            let b = self.read_ext(Extent {
+                off: e.off,
+                len: used,
+            })?;
             let (po, pl, pu) = space::parse_segment_header(&b)?;
             segs.push((e, used, b));
             e = Extent { off: po, len: pl };
@@ -1326,7 +1370,8 @@ impl Store {
     fn commit_space(&mut self) -> Result<()> {
         let rec = space::frame(&self.alloc.record());
         let condense = self.sb.root(ROOT_FREE).is_null()
-            || self.journal_bytes + rec.len() as u64 > (2 * self.snapshot_len).max(self.journal_min);
+            || self.journal_bytes + rec.len() as u64
+                > (2 * self.snapshot_len).max(self.journal_min);
         if condense {
             let old = self.sb.root(ROOT_FREE);
             self.release(old);
@@ -1370,7 +1415,10 @@ impl Store {
                 if (space::SEGMENT_HEADER + rec.len()) as u64 > units * UNIT {
                     bail!("journal record larger than its segment");
                 }
-                let (po, pl, pu) = self.journal.last().map_or((0, 0, 0), |&(e, u)| (e.off, e.len, u));
+                let (po, pl, pu) = self
+                    .journal
+                    .last()
+                    .map_or((0, 0, 0), |&(e, u)| (e.off, e.len, u));
                 let mut b = space::segment_header(po, pl, pu).to_vec();
                 b.extend_from_slice(&rec);
                 self.pwrite(&b, off * UNIT)?;
@@ -1488,7 +1536,9 @@ impl Store {
         if id < 0 {
             return Ok(Tile::ABSENT);
         }
-        Ok(self.idmaps[ty].floor(id as u128)?.map_or(Tile::ABSENT, |r| r.1))
+        Ok(self.idmaps[ty]
+            .floor(id as u128)?
+            .map_or(Tile::ABSENT, |r| r.1))
     }
 
     /// Map `id` to `t`, splitting the run it is in and merging equal
@@ -1574,7 +1624,14 @@ impl Store {
     /// commit that makes them current; `kind` is the slot of `written` they
     /// count in. Call `finish` on it before the commit.
     pub fn node_writer(&mut self, kind: usize) -> TreeWriter<'_> {
-        TreeWriter::new(&self.src, &mut self.alloc, &self.writes, self.crash_at, &mut self.written, kind)
+        TreeWriter::new(
+            &self.src,
+            &mut self.alloc,
+            &self.writes,
+            self.crash_at,
+            &mut self.written,
+            kind,
+        )
     }
 
     /// Every extent the current state uses, with a label, for the
@@ -1591,7 +1648,12 @@ impl Store {
         for m in &self.idmaps {
             v.extend(m.node_extents()?.into_iter().map(|e| (e, "ID map node")));
         }
-        v.extend(self.refs.node_extents()?.into_iter().map(|e| (e, "reference node")));
+        v.extend(
+            self.refs
+                .node_extents()?
+                .into_iter()
+                .map(|e| (e, "reference node")),
+        );
         v.push((self.sb.root(ROOT_FREE), "free-space snapshot"));
         v.extend(self.journal.iter().map(|j| (j.0, "free-space journal")));
         v.retain(|e| !e.0.is_null());
@@ -1602,9 +1664,20 @@ impl Store {
 
     /// Make everything written since the last commit the current state.
     pub fn commit(&mut self) -> Result<()> {
-        let gen = self.sb.generation.checked_add(1).context("generation counter exhausted")?;
+        let gen = self
+            .sb
+            .generation
+            .checked_add(1)
+            .context("generation counter exhausted")?;
         // Every tree's nodes into one region.
-        let mut w = TreeWriter::new(&self.src, &mut self.alloc, &self.writes, self.crash_at, &mut self.written, 2);
+        let mut w = TreeWriter::new(
+            &self.src,
+            &mut self.alloc,
+            &self.writes,
+            self.crash_at,
+            &mut self.written,
+            2,
+        );
         self.dir.tree.commit(gen, &mut w)?;
         w.kind = 1;
         for m in &mut self.idmaps {
@@ -1669,7 +1742,10 @@ impl Store {
     /// Move a reader to the newest generation. Returns whether it changed.
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn refresh(&mut self) -> Result<bool> {
-        ensure!(matches!(self.role, Role::Reader(_)), "refresh is for readers");
+        ensure!(
+            matches!(self.role, Role::Reader(_)),
+            "refresh is for readers"
+        );
         if Store::read_super(&self.src.file, &self.path)?.generation == self.sb.generation {
             return Ok(false);
         }
@@ -1706,13 +1782,19 @@ mod tests {
     #[test]
     fn damaged_superblocks_are_errors() {
         use crate::util::fuzz::{mutate, no_panic, Rng};
-        let good = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/fixture-applied.mosaic")).unwrap();
+        let good = std::fs::read(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/data/fixture-applied.mosaic"
+        ))
+        .unwrap();
         let mut rng = Rng(0x5b);
         for round in 0..20000 {
             let slot = &good[(round % 2) * SB_SIZE as usize..(round % 2 + 1) * SB_SIZE as usize];
             let mut bad = mutate(&mut rng, slot, 8);
             if round % 8 != 0 && bad.len() >= sb::HEADER_LEN + 4 {
-                let n = u32::from_le_bytes(bad[sb::HEADER_LEN..sb::HEADER_LEN + 4].try_into().unwrap()) as usize;
+                let n =
+                    u32::from_le_bytes(bad[sb::HEADER_LEN..sb::HEADER_LEN + 4].try_into().unwrap())
+                        as usize;
                 if n + 8 <= bad.len() {
                     let h = xxh3_64(&bad[..n]);
                     bad[n..n + 8].copy_from_slice(&h.to_le_bytes());
@@ -1728,8 +1810,12 @@ mod tests {
     #[test]
     fn damaged_files_are_errors() {
         use crate::util::fuzz::{no_panic, Rng};
-        let good = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/fixture-applied.mosaic")).unwrap();
-        let dir = std::env::temp_dir().join(format!("mosaic-fuzz-file-{}", std::process::id()));
+        let good = std::fs::read(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/data/fixture-applied.mosaic"
+        ))
+        .unwrap();
+        let dir = crate::util::TestDir::new(format!("mosaic-fuzz-file-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let mut rng = Rng(0xf11e);
         for round in 0..300 {
@@ -1888,7 +1974,13 @@ mod tests {
             incompat: INCOMPAT_NO_METADATA,
             ..Default::default()
         };
-        sb.roots[ROOT_DIR] = (Extent { off: 8192, len: 100 }, 2);
+        sb.roots[ROOT_DIR] = (
+            Extent {
+                off: 8192,
+                len: 100,
+            },
+            2,
+        );
         sb.roots[ROOT_FREE] = (Extent { off: 8320, len: 64 }, 0);
         sb
     }
@@ -1928,7 +2020,10 @@ mod tests {
         };
         let mut b = good.clone();
         b[sb::MAJOR..sb::MAJOR + 2].copy_from_slice(&2u16.to_le_bytes());
-        assert_eq!(Super::from_bytes(&reseal(b)).unwrap_err(), SbError::Major(2));
+        assert_eq!(
+            Super::from_bytes(&reseal(b)).unwrap_err(),
+            SbError::Major(2)
+        );
         let mut b = good.clone();
         b[sb::INCOMPAT..sb::INCOMPAT + 8].copy_from_slice(&(1u64 << 40).to_le_bytes());
         assert_eq!(
@@ -1948,7 +2043,7 @@ mod tests {
 
     #[test]
     fn open_refuses_unwritable_features() {
-        let dir = std::env::temp_dir().join(format!("mosaic-rocompat-{}", std::process::id()));
+        let dir = crate::util::TestDir::new(format!("mosaic-rocompat-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("t.mosaic");
         {
@@ -1985,7 +2080,7 @@ mod tests {
     /// until the count of segments passed the file's size in units.
     #[test]
     fn journal_cycles_are_errors() {
-        let dir = std::env::temp_dir().join(format!("mosaic-cycle-{}", std::process::id()));
+        let dir = crate::util::TestDir::new(format!("mosaic-cycle-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("t.mosaic");
         let mut s = Store::create(&path, 65536).unwrap();
@@ -1999,7 +2094,8 @@ mod tests {
         drop(s);
         use std::os::unix::fs::FileExt;
         let f = OpenOptions::new().write(true).open(&path).unwrap();
-        f.write_all_at(&space::segment_header(e.off, e.len, used), e.off).unwrap();
+        f.write_all_at(&space::segment_header(e.off, e.len, used), e.off)
+            .unwrap();
         drop(f);
         for writable in [false, true] {
             let err = format!("{:#}", Store::open(&path, writable).err().unwrap());
@@ -2012,19 +2108,32 @@ mod tests {
     /// damaged pointer of 4 GiB was allocated before the read failed.
     #[test]
     fn reads_past_the_file_are_refused_before_allocating() {
-        let dir = std::env::temp_dir().join(format!("mosaic-bigread-{}", std::process::id()));
+        let dir = crate::util::TestDir::new(format!("mosaic-bigread-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let src = Source::create(&dir.join("t")).unwrap();
         src.write_at(&[1; 100], DATA_START).unwrap();
-        assert_eq!(src.read(Extent { off: DATA_START, len: 100 }).unwrap(), vec![1; 100]);
-        let err = src.read(Extent { off: DATA_START, len: u32::MAX }).unwrap_err().to_string();
+        assert_eq!(
+            src.read(Extent {
+                off: DATA_START,
+                len: 100
+            })
+            .unwrap(),
+            vec![1; 100]
+        );
+        let err = src
+            .read(Extent {
+                off: DATA_START,
+                len: u32::MAX,
+            })
+            .unwrap_err()
+            .to_string();
         assert!(err.contains("past the end of the file"), "{err}");
         std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
     fn free_space_journal_across_reopens() {
-        let dir = std::env::temp_dir().join(format!("mosaic-space-{}", std::process::id()));
+        let dir = crate::util::TestDir::new(format!("mosaic-space-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("t.mosaic");
         let mut rng = 0x2545f4914f6cdd1du64;
@@ -2060,7 +2169,8 @@ mod tests {
             }
             let (snap, head) = (s.sb.root(ROOT_FREE), s.sb.root(ROOT_JOURNAL));
             s.commit().unwrap();
-            rollovers += (s.sb.root(ROOT_JOURNAL) != head && !s.sb.root(ROOT_JOURNAL).is_null()) as u32;
+            rollovers +=
+                (s.sb.root(ROOT_JOURNAL) != head && !s.sb.root(ROOT_JOURNAL).is_null()) as u32;
             condenses += (s.sb.root(ROOT_FREE) != snap) as u32;
             check_space(&s);
             if next(5) == 0 {
@@ -2068,15 +2178,26 @@ mod tests {
                 drop(s);
                 s = Store::open(&path, true).unwrap();
                 small(&mut s);
-                assert_eq!((s.alloc.free_list(), s.alloc.end_units, s.journal.clone()), before, "commit {g}");
+                assert_eq!(
+                    (s.alloc.free_list(), s.alloc.end_units, s.journal.clone()),
+                    before,
+                    "commit {g}"
+                );
                 check_space(&s);
                 for &x in &live {
                     let e = s.dir.get(Tile::new(16, x, 7)).unwrap().unwrap();
-                    assert!(s.read_ext(e).unwrap().iter().all(|&b| b == s.read_ext(e).unwrap()[0]));
+                    assert!(s
+                        .read_ext(e)
+                        .unwrap()
+                        .iter()
+                        .all(|&b| b == s.read_ext(e).unwrap()[0]));
                 }
             }
         }
-        assert!(rollovers > 10 && condenses > 3, "rollovers {rollovers}, condenses {condenses}");
+        assert!(
+            rollovers > 10 && condenses > 3,
+            "rollovers {rollovers}, condenses {condenses}"
+        );
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -2085,7 +2206,7 @@ mod tests {
     /// name the same block.
     #[test]
     fn idmap_runs_against_model() {
-        let dir = std::env::temp_dir().join(format!("mosaic-idmap-{}", std::process::id()));
+        let dir = crate::util::TestDir::new(format!("mosaic-idmap-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("t.mosaic");
         let mut s = Store::create(&path, 65536).unwrap();
@@ -2119,10 +2240,17 @@ mod tests {
                 s = Store::open(&path, true).unwrap();
             }
             for (&id, &t) in &model {
-                assert_eq!(s.idmap_get(WAY, id).unwrap(), t, "round {round}, id {id}, committed");
+                assert_eq!(
+                    s.idmap_get(WAY, id).unwrap(),
+                    t,
+                    "round {round}, id {id}, committed"
+                );
             }
             let runs = s.idmaps[WAY].range(0, u128::MAX).unwrap();
-            assert!(runs.windows(2).all(|w| w[0].1 != w[1].1), "neighbouring runs with one block");
+            assert!(
+                runs.windows(2).all(|w| w[0].1 != w[1].1),
+                "neighbouring runs with one block"
+            );
         }
         assert_eq!(s.idmap_get(NODE, 5).unwrap(), Tile::ABSENT);
         std::fs::remove_dir_all(&dir).ok();
@@ -2130,7 +2258,7 @@ mod tests {
 
     #[test]
     fn store_commit_reopen() {
-        let dir = std::env::temp_dir().join(format!("mosaic-store-{}", std::process::id()));
+        let dir = crate::util::TestDir::new(format!("mosaic-store-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("t.mosaic");
         {
@@ -2155,7 +2283,12 @@ mod tests {
         let t = Tile::new(8, 40, 90);
         assert_eq!(s.dir.part_count(t).unwrap(), 2);
         assert_eq!(
-            s.dir.parts(t).unwrap().iter().map(|p| p.0.part()).collect::<Vec<_>>(),
+            s.dir
+                .parts(t)
+                .unwrap()
+                .iter()
+                .map(|p| p.0.part())
+                .collect::<Vec<_>>(),
             vec![0, 3]
         );
         assert!(s.dir.is_root(t).unwrap() && !s.dir.is_root(Tile::new(9, 80, 180)).unwrap());

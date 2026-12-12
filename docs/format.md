@@ -243,8 +243,8 @@ its byte offset and byte length.
 | 16 | 8 × 3 | feature bits: compat, ro_compat, incompat |
 | 40 | 8 | generation |
 | 48 | 8 | end of file in bytes (end of the last extent in use) |
-| 56 | 8 | replication sequence number of the source, 0 if unknown |
-| 64 | 8 | replication timestamp, seconds since 1970, 0 if unknown |
+| 56 | 8 | replication sequence number of the state the data is at, 0 if unknown (section 6) |
+| 64 | 8 | replication timestamp of the data, seconds since 1970, 0 if unknown |
 | 72 | 4 × 4 | bounding box of the data at build time: west, south, east, north (i32, 10⁻⁷ degree); west > east if empty |
 | 88 | 8 × 3 | counts of nodes, ways, relations |
 | 112 | 4 | block weight bound |
@@ -543,6 +543,13 @@ apply-changes`.
    reference tree; ways that were waiting for it are patched.
 7. Changed blocks are re-encoded, split if needed, and the commit of
    section 5 is made.
+
+The commit also sets the replication fields of the superblock. When the
+diff's replication state is known (its `state.txt`), they become its
+sequence number and timestamp, so that a file updated from a replication
+source records how far it got in the same commit as the data. Otherwise
+the sequence number becomes 0, unknown, and the timestamp the later of its
+old value and the newest timestamp in the diff. The base URL is kept.
 
 ## 7. Reading
 

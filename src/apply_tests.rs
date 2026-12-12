@@ -366,7 +366,7 @@ fn run(seed: u64, rounds: usize, ops: usize, weight: u32) {
 }
 
 fn run_with(seed: u64, rounds: usize, ops: usize, weight: u32, meta: bool) {
-    let dir = std::env::temp_dir().join(format!("mosaic-apply-{}-{seed}", std::process::id()));
+    let dir = crate::util::TestDir::new(format!("mosaic-apply-{}-{seed}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("t.mosaic");
     let mut rng = Rng(seed * 2 + 1);
@@ -514,11 +514,17 @@ fn random_diffs_without_metadata() {
 fn verify_finds_damage() {
     use crate::store::{ref_key, NODE, REL, WAY};
     use crate::tile::Tile;
-    let dir = std::env::temp_dir().join(format!("mosaic-damage-{}", std::process::id()));
+    let dir = crate::util::TestDir::new(format!("mosaic-damage-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("t.mosaic");
     let mut rng = Rng(99);
-    let mut model = Model { el: BTreeMap::new(), next_id: [100, 100, 100], ghosts: Default::default(), ts: 1_700_000_000, meta: true };
+    let mut model = Model {
+        el: BTreeMap::new(),
+        next_id: [100, 100, 100],
+        ghosts: Default::default(),
+        ts: 1_700_000_000,
+        meta: true,
+    };
     let mut store = Store::create(&path, 600).unwrap();
     store.sync = false;
     store.commit().unwrap();
@@ -532,12 +538,21 @@ fn verify_finds_damage() {
         if want.is_empty() {
             assert_eq!(rep.errors, 0, "{:#?}", rep.messages);
         } else {
-            assert!(rep.messages.iter().any(|m| m.contains(want)), "expected {want:?}, got {:#?}", rep.messages);
+            assert!(
+                rep.messages.iter().any(|m| m.contains(want)),
+                "expected {want:?}, got {:#?}",
+                rep.messages
+            );
         }
     };
     check(&store, "");
 
-    let node = model.el.range((0, i64::MIN)..=(0, i64::MAX)).map(|e| e.0 .1).nth(3).unwrap();
+    let node = model
+        .el
+        .range((0, i64::MIN)..=(0, i64::MAX))
+        .map(|e| e.0 .1)
+        .nth(3)
+        .unwrap();
     let was = store.idmap_get(NODE, node).unwrap();
     store.idmap_set(NODE, node, Tile::new(14, 5, 5)).unwrap();
     store.commit().unwrap();

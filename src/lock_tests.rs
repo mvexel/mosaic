@@ -8,8 +8,8 @@ use std::process::{Child, Command};
 use std::time::{Duration, Instant};
 use xxhash_rust::xxh3::xxh3_64;
 
-fn scratch(name: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("mosaic-lock-{name}-{}", std::process::id()));
+fn scratch(name: &str) -> crate::util::TestDir {
+    let dir = crate::util::TestDir::new(format!("mosaic-lock-{name}-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     dir
 }
@@ -25,7 +25,8 @@ fn churn(s: &mut Store, round: u32) {
         }
     }
     for id in 0..3000i64 {
-        s.idmap_set(WAY, id * 3, Tile::new(10, ((id as u32) + round) % 13, 3)).unwrap();
+        s.idmap_set(WAY, id * 3, Tile::new(10, ((id as u32) + round) % 13, 3))
+            .unwrap();
     }
     s.commit().unwrap();
 }
@@ -61,17 +62,39 @@ fn pinned_reader_keeps_its_generation() {
         .live_extents()
         .unwrap()
         .into_iter()
-        .map(|(e, l)| if e == head { (Extent { off: e.off, len: reader.sb.journal_used }, l) } else { (e, l) })
+        .map(|(e, l)| {
+            if e == head {
+                (
+                    Extent {
+                        off: e.off,
+                        len: reader.sb.journal_used,
+                    },
+                    l,
+                )
+            } else {
+                (e, l)
+            }
+        })
         .collect();
     let before = hashes(&path, &ext);
-    let via_map: Vec<u64> = ext.iter().map(|(e, _)| xxh3_64(&reader.read_ext(*e).unwrap())).collect();
+    let via_map: Vec<u64> = ext
+        .iter()
+        .map(|(e, _)| xxh3_64(&reader.read_ext(*e).unwrap()))
+        .collect();
     assert_eq!(before, via_map);
     for r in 3..103 {
         churn(&mut w, r);
         assert_eq!(w.oldest_reader().unwrap(), Some(g));
     }
-    assert_eq!(hashes(&path, &ext), before, "a pinned generation was overwritten");
-    let via_map: Vec<u64> = ext.iter().map(|(e, _)| xxh3_64(&reader.read_ext(*e).unwrap())).collect();
+    assert_eq!(
+        hashes(&path, &ext),
+        before,
+        "a pinned generation was overwritten"
+    );
+    let via_map: Vec<u64> = ext
+        .iter()
+        .map(|(e, _)| xxh3_64(&reader.read_ext(*e).unwrap()))
+        .collect();
     assert_eq!(via_map, before);
     reader.finish_read().unwrap();
 
@@ -99,13 +122,17 @@ fn one_writer_per_file() {
     let path = dir.join("t.mosaic");
     let mut w = Store::create(&path, 65536).unwrap();
     churn(&mut w, 0);
-    let e = Store::open(&path, true).err().expect("a second writer was let in");
+    let e = Store::open(&path, true)
+        .err()
+        .expect("a second writer was let in");
     assert!(e.to_string().contains("another process"), "{e}");
     // Readers are welcome.
     let r = Store::open(&path, false).unwrap();
     drop(w);
     // Not replaced while it is read.
-    let e = Store::create(&path, 65536).err().expect("a file being read was replaced");
+    let e = Store::create(&path, 65536)
+        .err()
+        .expect("a file being read was replaced");
     assert!(e.to_string().contains("being read"), "{e}");
     drop(r);
     let w = Store::open(&path, true).unwrap();
@@ -132,8 +159,16 @@ fn lock_helper() {
 fn helper(mode: &str, path: &Path, ready: &Path) -> (Child, u64) {
     std::fs::remove_file(ready).ok();
     let mut child = Command::new(std::env::current_exe().unwrap())
-        .args(["lock_tests::lock_helper", "--exact", "--nocapture", "--test-threads=1"])
-        .env("MOSAIC_LOCK_HELPER", format!("{mode}|{}|{}", path.display(), ready.display()))
+        .args([
+            "lock_tests::lock_helper",
+            "--exact",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env(
+            "MOSAIC_LOCK_HELPER",
+            format!("{mode}|{}|{}", path.display(), ready.display()),
+        )
         .spawn()
         .unwrap();
     let t0 = Instant::now();
@@ -169,16 +204,26 @@ fn other_processes() {
         churn(&mut w, r);
         assert_eq!(w.oldest_reader().unwrap(), Some(g));
     }
-    assert!(w.readers().unwrap().iter().any(|&(rg, pid)| rg == g && pid == child.id() as u64));
+    assert!(w
+        .readers()
+        .unwrap()
+        .iter()
+        .any(|&(rg, pid)| rg == g && pid == child.id() as u64));
     child.kill().unwrap();
     child.wait().unwrap();
-    assert_eq!(w.oldest_reader().unwrap(), None, "a killed reader still counts");
+    assert_eq!(
+        w.oldest_reader().unwrap(),
+        None,
+        "a killed reader still counts"
+    );
     churn(&mut w, 4);
     drop(w);
 
     // A writer in another process keeps this one out.
     let (mut child, _) = helper("write", &path, &ready);
-    let e = Store::open(&path, true).err().expect("a second writer was let in");
+    let e = Store::open(&path, true)
+        .err()
+        .expect("a second writer was let in");
     assert!(e.to_string().contains("another process"), "{e}");
     assert!(Store::create(&path, 65536).is_err());
     child.kill().unwrap();
@@ -202,7 +247,8 @@ fn foreign_and_stale_lock_files() {
     let mut w = Store::create(&path, 65536).unwrap();
     churn(&mut w, 0);
     drop(w);
-    let open_err = |writable: bool| format!("{:#}", Store::open(&path, writable).err().expect("opened"));
+    let open_err =
+        |writable: bool| format!("{:#}", Store::open(&path, writable).err().expect("opened"));
 
     // Something else of that name.
     std::fs::remove_file(&lock).unwrap();
@@ -276,8 +322,16 @@ fn chmod(p: &Path, mode: u32) {
 /// Run `lock_dir_child` in a child process with `MOSAIC_LOCK_DIR` set.
 fn lock_dir_child_run(mode: &str, path: &Path, ready: &Path, locks: &Path) {
     let st = Command::new(std::env::current_exe().unwrap())
-        .args(["lock_tests::lock_dir_child", "--exact", "--nocapture", "--test-threads=1"])
-        .env("MOSAIC_LOCK_CHILD", format!("{mode}|{}|{}", path.display(), ready.display()))
+        .args([
+            "lock_tests::lock_dir_child",
+            "--exact",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env(
+            "MOSAIC_LOCK_CHILD",
+            format!("{mode}|{}|{}", path.display(), ready.display()),
+        )
         .env("MOSAIC_LOCK_DIR", locks)
         .status()
         .unwrap();
@@ -291,14 +345,24 @@ fn lock_dir_child() {
         return;
     };
     let mut it = job.split('|');
-    let (mode, path, ready) = (it.next().unwrap(), Path::new(it.next().unwrap()), Path::new(it.next().unwrap()));
+    let (mode, path, ready) = (
+        it.next().unwrap(),
+        Path::new(it.next().unwrap()),
+        Path::new(it.next().unwrap()),
+    );
     let locks = PathBuf::from(std::env::var_os("MOSAIC_LOCK_DIR").unwrap());
     if mode == "writable" {
         // The lock file is in MOSAIC_LOCK_DIR, and a reader in another
         // process that finds it there holds its generation.
         let mut w = Store::open(path, true).unwrap();
-        let names: Vec<_> = std::fs::read_dir(&locks).unwrap().map(|e| e.unwrap().file_name()).collect();
-        assert!(names.len() == 1 && names[0].to_string_lossy().starts_with("mosaic-"), "{names:?}");
+        let names: Vec<_> = std::fs::read_dir(&locks)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert!(
+            names.len() == 1 && names[0].to_string_lossy().starts_with("mosaic-"),
+            "{names:?}"
+        );
         let (mut child, g) = helper("read", path, ready);
         churn(&mut w, 7);
         assert_eq!(w.oldest_reader().unwrap(), Some(g));
@@ -309,7 +373,12 @@ fn lock_dir_child() {
         // A MOSAIC_LOCK_DIR that cannot be written is as none.
         let r = Store::open(path, false).unwrap();
         r.finish_read().unwrap();
-        let e = format!("{:#}", Store::open(path, true).err().expect("a writer without a lock file"));
+        let e = format!(
+            "{:#}",
+            Store::open(path, true)
+                .err()
+                .expect("a writer without a lock file")
+        );
         assert!(e.contains("MOSAIC_LOCK_DIR"), "{e}");
     }
 }
@@ -337,7 +406,12 @@ fn read_only_directories() {
 
     let r = Store::open(&path, false).unwrap();
     r.finish_read().unwrap();
-    let e = format!("{:#}", Store::open(&path, true).err().expect("a writer without a lock file"));
+    let e = format!(
+        "{:#}",
+        Store::open(&path, true)
+            .err()
+            .expect("a writer without a lock file")
+    );
     assert!(e.contains("MOSAIC_LOCK_DIR"), "{e}");
     assert!(!data.join("t.mosaic.lock").exists());
 
@@ -360,7 +434,10 @@ fn read_only_directories() {
 
 /// Names in a directory, sorted.
 fn names(dir: &Path) -> Vec<String> {
-    let mut v: Vec<String> = std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+    let mut v: Vec<String> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
     v.sort();
     v
 }
@@ -428,7 +505,10 @@ fn symbolic_links_to_data_files() {
     churn(&mut w, 1);
     let g = w.sb.generation;
     drop(w);
-    assert!(std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
+    assert!(std::fs::symlink_metadata(&link)
+        .unwrap()
+        .file_type()
+        .is_symlink());
     assert_eq!(names(&links), ["f.mosaic", "f.mosaic.lock"]);
     assert_eq!(names(&real), ["f.mosaic"]);
     assert_eq!(Store::open(&link, false).unwrap().sb.generation, g);

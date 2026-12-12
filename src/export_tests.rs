@@ -18,7 +18,7 @@ use crate::store::{Store, INCOMPAT_NO_METADATA};
 use crate::tile::BBox;
 use osmpbf::{BlobDecode, BlobReader, Element, ElementReader, RelMemberType};
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 struct Rng(u64);
 
@@ -34,8 +34,8 @@ impl Rng {
     }
 }
 
-fn scratch(name: &str) -> PathBuf {
-    let d = std::env::temp_dir().join(format!("mosaic-export-{name}-{}", std::process::id()));
+fn scratch(name: &str) -> crate::util::TestDir {
+    let d = crate::util::TestDir::new(format!("mosaic-export-{name}-{}", std::process::id()));
     std::fs::create_dir_all(&d).unwrap();
     d
 }
@@ -420,10 +420,10 @@ fn round_trip(meta: bool) {
         [bb.left, bb.bottom, bb.right, bb.top],
         [-111.9, 37.0, -109.0, 42.0]
     );
-    // Apply keeps the sequence number of the source, which no longer
-    // describes the data: the header leaves it out.
+    // A diff applied without its replication state leaves the sequence
+    // number unknown: the header leaves it out.
     assert!(store.sb.generation > 1);
-    assert_eq!(store.sb.repl_seq, 7_404_200);
+    assert_eq!(store.sb.repl_seq, 0);
     assert_eq!(h.osmosis_replication_sequence_number(), None);
     assert_eq!(
         h.osmosis_replication_base_url(),
@@ -467,8 +467,8 @@ fn export_reads_back_without_metadata() {
 }
 
 /// A file as built carries the sequence number of its source to the
-/// header. Once a change is applied, the header leaves it out and keeps
-/// the timestamp and the base URL.
+/// header. Once a change is applied without its replication state, the
+/// header leaves it out and keeps the timestamp and the base URL.
 #[test]
 fn the_header_drops_the_sequence_number_after_an_apply() {
     let dir = scratch("seq");
@@ -493,6 +493,24 @@ fn the_header_drops_the_sequence_number_after_an_apply() {
         h.osmosis_replication_base_url(),
         Some("https://planet.openstreetmap.org/replication/minute")
     );
+
+    // A diff applied with its state records its sequence number and
+    // timestamp, and the header carries them again.
+    let mut c = elements(1).swap_remove(0);
+    c.ts = 1_796_000_100;
+    c.version += 1;
+    let mut ap = Applier::new(&mut store).unwrap();
+    ap.state = Some(crate::replication::State {
+        seq: 7_500_000,
+        ts: 1_796_000_120,
+    });
+    ap.apply(&[c]).unwrap();
+    drop(ap);
+    let out = dir.join("updated.osm.pbf");
+    export_with(&store, &out, 2);
+    let h = header(&out);
+    assert_eq!(h.osmosis_replication_sequence_number(), Some(7_500_000));
+    assert_eq!(h.osmosis_replication_timestamp(), Some(1_796_000_120));
     std::fs::remove_dir_all(&dir).ok();
 }
 
