@@ -4,17 +4,17 @@ Mosaic is a crate of its own. It was first written on a branch of the
 cosmo repository, shares no code with cosmo, and nothing in cosmo depends
 on it.
 
-The user-facing CLI is maintained in the separate `mosaic-tool` repository.
-This crate exposes the shared format engine through `src/lib.rs`; `src/main.rs`
-is the reference executable. Changes to command-line UX belong in `mosaic-tool`.
-Its vendored engine snapshot is tracked in that repository's `vendor/README.md`.
+This repository builds the format library exposed through `src/lib.rs`.
+The executable and all command-line tests belong in
+[mosaic-tool](https://github.com/mvexel/mosaic-tool). Its vendored engine snapshot
+is tracked in that repository's `vendor/README.md`.
 
 ## Build and test
 
 ```bash
-cargo build --release --features reference-cli
-cargo test --release --all-features
-cargo clippy --release --all-features --all-targets -- -D warnings
+cargo build --release
+cargo test --release
+cargo clippy --release --all-targets -- -D warnings
 cargo fmt --check
 ```
 
@@ -22,9 +22,9 @@ CI runs these checks, plus library-only compilation and package verification, on
 pull request (`.github/workflows/ci.yml`).
 
 `apply_tests.rs` grows a file from nothing with random diffs and compares it
-with an in-memory model after every commit. `tests/cli.rs` runs the binary
-as a user does, including `update` from a local replication source, killed
-inside each of its writes and run again.
+with an in-memory model after every commit. The command-line tests in
+`mosaic-tool` cover conversion, extraction and replication recovery by running
+the executable as a user does.
 
 `fuzz/` holds cargo-fuzz targets for each decoder: blocks, tree nodes,
 envelopes, superblocks, free space, osmChange, PBF, and whole files.
@@ -42,7 +42,9 @@ alters the bytes of a build must say why.
 
 ## Developer commands
 
-These are left out of `mosaic --help` but work as before:
+These commands are provided by `mosaic-tool`, including the commands hidden
+from its `--help`. Build that tool with the library snapshot under test before
+using these commands or the scripts below:
 
 ```bash
 # Read benchmarks: decode everything, or geometry only; the same totals
@@ -106,8 +108,8 @@ needs `systemd-run --user` with the memory controller.
 
 CI tests small files only. Before a release, and once at the end of a body
 of work rather than at each step of it, `scripts/phase-test.sh` runs on the
-United States on a Linux machine with 30 GiB of memory. It compares the
-binary built from the change with one built from the commit before it:
+United States on a Linux machine with 30 GiB of memory. It compares two
+`mosaic-tool` builds, using engine snapshots from the change and its predecessor:
 
 ```bash
 scripts/phase-test.sh OLD_MOSAIC NEW_MOSAIC us.osm.pbf us.poly HOURLY_DIFF_DIR WORK_DIR
@@ -120,8 +122,8 @@ It must end with `phase-test: PASSED`.
 The crates.io package name is `mosaic-osm`; `mosaic` is already owned by an
 unrelated project. The library's Rust import name remains `mosaic`. The first
 library version is 0.1.0, independent of the existing reference binary's `v0.1.0`
-tag. A library release uses `mosaic-osm-v0.1.0` so it does not trigger the binary
-release workflow.
+tag. Library releases use tags such as `mosaic-osm-v0.1.0`.
+Binary releases are maintained in the `mosaic-tool` repository.
 
 Publication has not been performed. When publication is authorized:
 
@@ -145,17 +147,9 @@ To verify an uncommitted preparation locally without uploading, run
 `cargo publish --dry-run --allow-dirty --locked`. This checks registry metadata,
 packages the sources and compiles the extracted package, but skips the upload.
 
-## Releases
+## Golden files and versions
 
-1. Move the `Unreleased` section of `CHANGELOG.md` under the new version
-   and set `version` in `Cargo.toml`. The version is written into every
-   file as its creator, so build `tests/data/fixture.mosaic` again
-   (`mosaic build tests/data/fixture.osm.pbf tests/data/fixture.mosaic
-   --block-weight 8192`) and check with `cmp -l` that only the superblock
-   differs.
-2. Merge to `main`, then tag: `git tag v0.1.0 && git push origin v0.1.0`.
-3. The release workflow builds the binaries for Linux (x86_64, aarch64) and
-   macOS (arm64) and makes a draft release with them and the version's
-   section of the changelog. Check it and publish it. If a build failed,
-   for instance because no macOS runner was free, the draft says which
-   archive is missing; re-run the failed job and it is added to the draft.
+The library version is recorded as the file creator. When changing the version,
+rebuild `tests/data/fixture.mosaic` using `mosaic-tool` with the updated engine
+snapshot (`mosaic build tests/data/fixture.osm.pbf tests/data/fixture.mosaic
+--block-weight 8192`). Check with `cmp -l` that only the superblock differs.
