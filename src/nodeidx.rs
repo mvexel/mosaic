@@ -306,6 +306,10 @@ impl WayGeoms {
         self.ids.len()
     }
 
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
     pub fn get(&self, id: i64) -> Option<(&[i32], &[i32])> {
         let i = self.ids.binary_search(&id).ok()?;
         let s = if i == 0 { 0 } else { self.ends[i - 1] as usize };

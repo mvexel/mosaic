@@ -326,6 +326,7 @@ impl Digest {
 }
 
 /// Canonical bytes of an element, shared by both sides of a comparison.
+#[derive(Default)]
 pub struct Canon {
     pub buf: Vec<u8>,
 }

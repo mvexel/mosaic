@@ -1684,7 +1684,7 @@ mod tests {
     #[test]
     fn fuzz_regressions() {
         use crate::tile::NO_COORD;
-        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/fuzz/regressions/block");
+        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/regressions/block");
         let mut dec = Decoder::new().unwrap();
         dec.skip_sums = true;
         let ok = |x: i32, y: i32| {

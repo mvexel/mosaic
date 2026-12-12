@@ -203,3 +203,41 @@ fn update_killed_at_every_write() {
     }
     assert!(crashed > 5, "only {crashed} writes");
 }
+
+/// Derived changes reconstruct the target snapshot, including deletions.
+#[test]
+fn derived_changes_round_trip() {
+    let d = Dir::new("derive");
+    let original = data("fixture.mosaic");
+    let target = data("fixture-applied.mosaic");
+    for suffix in ["osc", "osc.gz"] {
+        let diff = d.0.join(format!("derived.{suffix}"));
+        let copy = d.0.join(format!("copy-{suffix}.mosaic"));
+        let pbf = d.0.join(format!("target-{suffix}.osm.pbf"));
+        let o = mosaic(&[
+            "derive-changes",
+            original.to_str().unwrap(),
+            target.to_str().unwrap(),
+            diff.to_str().unwrap(),
+        ]);
+        assert!(o.status.success(), "{}", text(&o));
+        std::fs::copy(&original, &copy).unwrap();
+        let o = mosaic(&["apply", copy.to_str().unwrap(), diff.to_str().unwrap()]);
+        assert!(o.status.success(), "{}", text(&o));
+        let o = mosaic(&["export", target.to_str().unwrap(), pbf.to_str().unwrap()]);
+        assert!(o.status.success(), "{}", text(&o));
+        let o = mosaic(&["check", copy.to_str().unwrap(), pbf.to_str().unwrap()]);
+        assert!(o.status.success(), "{}", text(&o));
+        let o = mosaic(&["validate", copy.to_str().unwrap()]);
+        assert!(o.status.success(), "{}", text(&o));
+        let saved = std::fs::read(&diff).unwrap();
+        let o = mosaic(&[
+            "derive-changes",
+            original.to_str().unwrap(),
+            target.to_str().unwrap(),
+            diff.to_str().unwrap(),
+        ]);
+        assert!(!o.status.success());
+        assert_eq!(saved, std::fs::read(diff).unwrap());
+    }
+}
